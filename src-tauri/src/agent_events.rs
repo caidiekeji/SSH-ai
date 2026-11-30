@@ -164,7 +164,8 @@ mod tests {
         let snap = sample();
         log.record("plan_ready", &state, &snap, "Authorization: secret-token");
         log.record("step_finished", &state, &snap, "ok");
-        let body = std::fs::read_to_string(dir.join("events.jsonl")).expect("events");
+        let run_dir = dir.join("agent_runs").join("7");
+        let body = std::fs::read_to_string(run_dir.join("events.jsonl")).expect("events");
         assert_eq!(body.lines().count(), 2);
         assert!(!body.contains("secret-token"));
         let cp = log.latest().expect("checkpoint");

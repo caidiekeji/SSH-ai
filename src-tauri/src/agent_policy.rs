@@ -101,7 +101,7 @@ pub fn is_goal_assertive(e: Option<&ExpectSpec>) -> bool {
 /// The model proposes expectations; this gate refuses the obviously lazy
 /// ones so `done` cannot be bought with `contains:["ok"]`.
 pub fn is_trivial_expect(e: &ExpectSpec) -> bool {
-    let trivial_needle = |s: &str| s.trim().chars().count() < 2;
+    let trivial_needle = |s: &str| s.trim().chars().count() <= 2;
     let contains_trivial = !e.contains.is_empty()
         && e.exit_code.is_none()
         && e.contains.iter().all(|s| trivial_needle(s));
