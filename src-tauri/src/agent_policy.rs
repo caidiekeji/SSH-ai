@@ -89,7 +89,27 @@ pub fn has_output_check(e: &ExpectSpec) -> bool {
 /// Done without ever checking the goal. Acceptance IDs are therefore derived
 /// only from steps carrying a positive output assertion.
 pub fn is_goal_assertive(e: Option<&ExpectSpec>) -> bool {
-    e.is_some_and(|s| is_assertive(Some(s)) && has_output_check(s))
+    e.is_some_and(|s| {
+        is_assertive(Some(s))
+            && has_output_check(s)
+            && !is_trivial_expect(s)
+    })
+}
+
+/// A template-level check against assertions that are technically checkable
+/// but prove nothing: one-character needles, or regexes that match anything.
+/// The model proposes expectations; this gate refuses the obviously lazy
+/// ones so `done` cannot be bought with `contains:["ok"]`.
+pub fn is_trivial_expect(e: &ExpectSpec) -> bool {
+    let trivial_needle = |s: &str| s.trim().chars().count() < 2;
+    let contains_trivial = !e.contains.is_empty()
+        && e.exit_code.is_none()
+        && e.contains.iter().all(|s| trivial_needle(s));
+    let regex_trivial = e.regex.as_ref().is_some_and(|r| {
+        let t = r.trim();
+        t.is_empty() || t == ".*" || t == "^" || t == "$"
+    });
+    contains_trivial || regex_trivial
 }
 
 /// May a passing verification count as goal evidence for the acceptance
@@ -180,7 +200,7 @@ pub fn resolve_acceptance_ids(steps: &[(u32, bool, bool)]) -> Vec<u32> {
 }
 
 /// The evidence the acceptance verdict is computed from.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct AcceptanceState {
     /// Required steps whose assertions passed during Phase 1.
     pub passed_step_ids: HashSet<u32>,
@@ -390,6 +410,33 @@ pub fn trim_history<T: Clone>(list: &[T], budget: usize, cost_of: impl Fn(&T) ->
     }
     kept.reverse();
     kept
+}
+
+/// Keep a compact trace of EVERY step instead of dropping old ones entirely.
+///
+/// `trim_history` loses the first failure — the exact evidence a planner
+/// needs to avoid repeating a mistake. Claude Code's compaction keeps a
+/// hard "never compress" set; here the cheap equivalent is a one-line trace
+/// (command + pass/fail) of the steps that no longer fit in full.
+pub fn history_trace(list: &[crate::ai::AgentStepIn], kept: &[crate::ai::AgentStepIn]) -> String {
+    let kept_cmds: std::collections::HashSet<&str> =
+        kept.iter().map(|s| s.command.as_str()).collect();
+    let skipped: Vec<String> = list
+        .iter()
+        .filter(|s| !kept_cmds.contains(s.command.as_str()))
+        .map(|s| {
+            let verdict = match s.verified {
+                Some(true) => "通过",
+                Some(false) => "断言失败",
+                None => "无断言",
+            };
+            format!("{}（{verdict}）", s.command)
+        })
+        .collect();
+    if skipped.is_empty() {
+        return String::new();
+    }
+    format!("\n[已压缩的历史步骤]\n- {}\n（以上步骤的完整输出已被裁剪，仅保留结论）", skipped.join("\n- "))
 }
 
 /// Normalize a command so two spellings of the same intent compare equal.
@@ -1225,4 +1272,46 @@ mod tests {
             IdempotencyVerdict::Proceed
         ));
     }
+    #[test]
+    fn weak_expectations_are_rejected() {
+        let weak = ExpectSpec {
+            exit_code: None,
+            contains: vec!["ok".into()],
+            not_contains: vec![],
+            regex: None,
+        };
+        assert!(is_trivial_expect(&weak));
+        assert!(!is_goal_assertive(Some(&weak)));
+
+        let strong = ExpectSpec {
+            exit_code: Some(0),
+            contains: vec!["active".into()],
+            not_contains: vec![],
+            regex: None,
+        };
+        assert!(!is_trivial_expect(&strong));
+        assert!(is_goal_assertive(Some(&strong)));
+    }
+
+    #[test]
+    fn history_trace_keeps_dropped_step_conclusions() {
+        let steps: Vec<crate::ai::AgentStepIn> = (1..=5)
+            .map(|i| crate::ai::AgentStepIn {
+                command: format!("cmd{i}"),
+                output: "x".repeat(100),
+                kind: "exec".into(),
+                description: String::new(),
+                expect: String::new(),
+                verified: Some(i == 1),
+                exit_code: None,
+                failures: vec![],
+            })
+            .collect();
+        let kept = trim_history(&steps, 250, |h| h.output.len());
+        let trace = history_trace(&steps, &kept);
+        assert!(trace.contains("cmd1"));
+        assert!(trace.contains("通过"));
+        assert!(kept.len() < steps.len());
+    }
+
 }

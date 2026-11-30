@@ -591,7 +591,19 @@ function AgentCard() {
             {approval.description && <div className="agent-step-desc">{approval.description}</div>}
             <div className="agent-appr-actions">
               <button className="primary small" onClick={() => void useStore.getState().resolveAgent(true)}>批准执行</button>
-              <button className="small" onClick={() => void useStore.getState().resolveAgent(false)}>拒绝</button>
+              <button
+                className="small"
+                onClick={() => {
+                  const edited = window.prompt("输入替代命令（作为反馈交给模型重新规划，不会直接执行）：", approval.command);
+                  if (edited && edited.trim()) {
+                    void useStore.getState().resolveAgentDecision({ edit: edited.trim() });
+                  }
+                }}
+              >
+                建议修改
+              </button>
+              <button className="small" onClick={() => void useStore.getState().resolveAgentDecision("rejectStep")}>拒绝本步</button>
+              <button className="small" onClick={() => void useStore.getState().resolveAgentDecision("rejectRun")}>拒绝并停止</button>
             </div>
           </div>
         )}

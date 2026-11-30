@@ -123,6 +123,12 @@ export const ipc = {
   agentApprove: (runId: number, approved: boolean) =>
     invoke<void>("agent_approve", { runId, approved }),
 
+  /** Graded answer: approve / edit / reject-step / reject-run. */
+  agentApproveDecision: (
+    runId: number,
+    decision: "approve" | { edit: string } | "rejectStep" | "rejectRun",
+  ) => invoke<void>("agent_approve_decision", { runId, decision }),
+
   /** Stop a running agent task (also cancels the in-flight remote command). */
   agentRunStop: (runId: number) => invoke<void>("agent_run_stop", { runId }),
 

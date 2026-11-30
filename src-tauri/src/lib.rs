@@ -6,9 +6,11 @@
 //! - HC-04: LLM traffic goes directly to the user's base_url.
 //! - HC-05: raw PTY bytes are normalized before any LLM sees them.
 
+mod agent_events;
 mod agent_plan;
 mod agent_policy;
 mod agent_runner;
+mod agent_state;
 mod agent_shell;
 mod ai;
 mod commands;
@@ -150,6 +152,8 @@ pub fn run() {
             // run, answers approvals, stops it, and reads the snapshot.
             commands::agent_run_start,
             commands::agent_approve,
+            commands::agent_approve_decision,
+            commands::agent_run_checkpoint,
             commands::agent_run_stop,
             commands::agent_run_snapshot,
             commands::agent_run_for_session,

@@ -142,6 +142,7 @@ interface Store {
   startAgent: (goal: string) => Promise<void>;
   stopAgent: () => Promise<void>;
   resolveAgent: (ok: boolean) => Promise<void>;
+  resolveAgentDecision: (decision: "approve" | { edit: string } | "rejectStep" | "rejectRun") => Promise<void>;
 
   // ---- server dashboard ----
   serverInfo: ServerInfo | null;
@@ -697,6 +698,15 @@ export const useStore = create<Store>((set, get) => ({
     if (!runId) return;
     try {
       await ipc.agentApprove(runId, ok);
+    } catch (e) {
+      set({ agentError: String(e) });
+    }
+  },
+  resolveAgentDecision: async (decision) => {
+    const runId = get().agentRunId;
+    if (!runId) return;
+    try {
+      await ipc.agentApproveDecision(runId, decision);
     } catch (e) {
       set({ agentError: String(e) });
     }

@@ -1679,7 +1679,7 @@ pub async fn agent_run_start(
             .unwrap_or_else(|e| e.into_inner())
             .take()
         {
-            let _ = tx.send(false);
+            let _ = tx.send(crate::agent_runner::ApprovalDecision::RejectRun);
         }
         // Drop the old run's handle: a session hosts at most one task, and
         // the registry must not grow without bound.
@@ -1723,6 +1723,11 @@ pub async fn agent_run_start(
             usage: None,
         })),
         approval_tx: Arc::new(Mutex::new(None)),
+        log: Mutex::new(
+            crate::agent_events::RunLog::open(&state.data_dir, run_id)
+                .unwrap_or_else(|_| crate::agent_events::RunLog::in_memory()),
+        ),
+        run_state: Mutex::new(crate::agent_state::RunState::new()),
     });
     state.agent_runs.insert(run.clone());
 
@@ -1764,6 +1769,25 @@ pub fn agent_approve(
     run_id: u64,
     approved: bool,
 ) -> Result<(), String> {
+    answer_approval(&state, run_id, crate::agent_runner::ApprovalDecision::from_bool(approved))
+}
+
+/// Graded approval: approve, edit (feedback for replanning), reject just this
+/// step, or reject and stop. The legacy boolean command delegates here too.
+#[tauri::command]
+pub fn agent_approve_decision(
+    state: State<'_, AppState>,
+    run_id: u64,
+    decision: crate::agent_runner::ApprovalDecision,
+) -> Result<(), String> {
+    answer_approval(&state, run_id, decision)
+}
+
+fn answer_approval(
+    state: &AppState,
+    run_id: u64,
+    decision: crate::agent_runner::ApprovalDecision,
+) -> Result<(), String> {
     let run = state
         .agent_runs
         .get(run_id)
@@ -1774,14 +1798,13 @@ pub fn agent_approve(
         .unwrap_or_else(|e| e.into_inner())
         .take()
         .ok_or("当前没有等待确认的操作".to_string())?;
-    // Record the answer so the UI can show it, then wake the controller.
     {
         let mut pending = run.pending.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = pending.as_mut() {
-            p.answer = Some(approved);
+            p.answer = Some(decision.clone());
         }
     }
-    tx.send(approved)
+    tx.send(decision)
         .map_err(|_| "任务已结束，确认无法送达".to_string())
 }
 
@@ -1805,7 +1828,7 @@ pub async fn agent_run_stop(state: State<'_, AppState>, run_id: u64) -> Result<(
         .unwrap_or_else(|e| e.into_inner())
         .take()
     {
-        let _ = tx.send(false);
+        let _ = tx.send(crate::agent_runner::ApprovalDecision::RejectRun);
     }
     // Cancel the remote command as well.
     let _ = agent_cancel_inner(&state, run.session_id).await;
@@ -1826,6 +1849,20 @@ pub fn agent_run_snapshot(
         .ok_or("任务不存在或已结束".to_string())?;
     let snap = run.snapshot.lock().unwrap_or_else(|e| e.into_inner());
     Ok(snap.clone())
+}
+
+/// Latest durable checkpoint for a run (debug / audit surface).
+#[tauri::command]
+pub fn agent_run_checkpoint(
+    state: State<'_, AppState>,
+    run_id: u64,
+) -> Result<Option<crate::agent_events::Checkpoint>, String> {
+    let run = state
+        .agent_runs
+        .get(run_id)
+        .ok_or("任务不存在或已结束".to_string())?;
+    let log = run.log.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(log.latest())
 }
 
 /// The run attached to a session, if any.
