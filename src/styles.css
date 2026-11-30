@@ -3,123 +3,14 @@
    多色主题 · 对话式 AI 面板 · 服务器仪表盘 · WCAG AA
    ============================================================ */
 
-/* ---------- Theme: 深色（默认） ---------- */
+/* 色彩 Token 真源在文件末尾「主题 v2」分区（GitHub/Nord/Everforest/Rosé Pine）。
+   此处只保留与主题无关的结构 Token。 */
 :root {
   color-scheme: dark;
-  --bg: #0f1216;
-  --panel: #161b22;
-  --panel-2: #1c2128;
-  --border: #2a3038;
-  --border-soft: #21262d;
-  --text: #e6edf3;
-  --text-dim: #9198a1;
-  --faint: #6e7681;
-  --accent: #4c8dff;
-  --accent-soft: rgba(76, 141, 255, 0.15);
-  --ai: #a78bfa;
-  --ai-soft: rgba(167, 139, 250, 0.14);
-  --green: #3fb950;
-  --yellow: #d29922;
-  --red: #f85149;
-  --cmd-bg: #0d1015;
-  --cmd-text: #9ecbff;
-  --focus-ring: 0 0 0 3px rgba(76, 141, 255, 0.18);
   --radius: 8px;
   --radius-lg: 12px;
   --mono: "JetBrains Mono", "Cascadia Mono", Consolas, "Courier New", monospace;
   font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
-}
-
-/* ---------- Theme: 日间 ---------- */
-[data-theme="light"] {
-  color-scheme: light;
-  --bg: #ffffff;
-  --panel: #f6f8fa;
-  --panel-2: #ffffff;
-  --border: #d0d7de;
-  --border-soft: #e4e9ee;
-  --text: #1f2328;
-  --text-dim: #59636e;
-  --faint: #8c959f;
-  --accent: #0969da;
-  --accent-soft: rgba(9, 105, 218, 0.12);
-  --ai: #8250df;
-  --ai-soft: rgba(130, 80, 223, 0.12);
-  --green: #1a7f37;
-  --yellow: #9a6700;
-  --red: #cf222e;
-  --cmd-bg: #f6f8fa;
-  --cmd-text: #0550ae;
-  --focus-ring: 0 0 0 3px rgba(9, 105, 218, 0.2);
-}
-
-/* ---------- Theme: 海洋 ---------- */
-[data-theme="ocean"] {
-  color-scheme: dark;
-  --bg: #0b1220;
-  --panel: #101a2c;
-  --panel-2: #152238;
-  --border: #24344d;
-  --border-soft: #1c2b42;
-  --text: #e2e8f0;
-  --text-dim: #94a3b8;
-  --faint: #64748b;
-  --accent: #38bdf8;
-  --accent-soft: rgba(56, 189, 248, 0.15);
-  --ai: #818cf8;
-  --ai-soft: rgba(129, 140, 248, 0.14);
-  --green: #4ade80;
-  --yellow: #fbbf24;
-  --red: #f87171;
-  --cmd-bg: #0a1526;
-  --cmd-text: #7dd3fc;
-  --focus-ring: 0 0 0 3px rgba(56, 189, 248, 0.18);
-}
-
-/* ---------- Theme: 森林 ---------- */
-[data-theme="forest"] {
-  color-scheme: dark;
-  --bg: #0c1310;
-  --panel: #121d16;
-  --panel-2: #17251c;
-  --border: #274032;
-  --border-soft: #1e3226;
-  --text: #e3ece5;
-  --text-dim: #9db3a4;
-  --faint: #6b8172;
-  --accent: #34d399;
-  --accent-soft: rgba(52, 211, 153, 0.14);
-  --ai: #a3e635;
-  --ai-soft: rgba(163, 230, 53, 0.13);
-  --green: #4ade80;
-  --yellow: #d29922;
-  --red: #f87171;
-  --cmd-bg: #0a110d;
-  --cmd-text: #86efac;
-  --focus-ring: 0 0 0 3px rgba(52, 211, 153, 0.18);
-}
-
-/* ---------- Theme: 樱花 ---------- */
-[data-theme="sakura"] {
-  color-scheme: dark;
-  --bg: #171015;
-  --panel: #1f161c;
-  --panel-2: #271c23;
-  --border: #3d2b36;
-  --border-soft: #322430;
-  --text: #f2e6ec;
-  --text-dim: #c4a3b2;
-  --faint: #8f6f7e;
-  --accent: #f472b6;
-  --accent-soft: rgba(244, 114, 182, 0.14);
-  --ai: #c084fc;
-  --ai-soft: rgba(192, 132, 252, 0.14);
-  --green: #4ade80;
-  --yellow: #fbbf24;
-  --red: #fb7185;
-  --cmd-bg: #130d11;
-  --cmd-text: #f9a8d4;
-  --focus-ring: 0 0 0 3px rgba(244, 114, 182, 0.18);
 }
 
 * { box-sizing: border-box; }
@@ -138,7 +29,9 @@ html, body, #root {
 ::-webkit-scrollbar-thumb:hover { background: var(--text-dim); }
 ::-webkit-scrollbar-track { background: transparent; }
 
-button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible {
+/* 文本框聚焦不显示选中边框/焦点环（用户要求）；
+   键盘焦点环仅保留在按钮上，保证 Tab 导航可达性。 */
+button:focus-visible {
   outline: none;
   border-color: var(--accent);
   box-shadow: var(--focus-ring);
@@ -199,7 +92,8 @@ select, input, textarea {
   font-family: inherit;
   transition: border-color 150ms ease, box-shadow 150ms ease;
 }
-select:focus, input:focus, textarea:focus { border-color: var(--accent); box-shadow: var(--focus-ring); }
+select:hover, input:hover, textarea:hover { border-color: var(--border); }
+select:disabled, input:disabled, textarea:disabled { opacity: 0.5; cursor: not-allowed; }
 .topbar select { cursor: pointer; }
 
 button {
@@ -236,7 +130,7 @@ button.small { padding: 2px 9px; font-size: 12px; border-radius: 6px; }
   background: var(--panel);
   border-right: 1px solid var(--border);
   overflow-y: auto;
-  padding: 10px;
+  padding: 12px;
 }
 .server-panel h3, .ai-sidebar h3 {
   margin: 6px 0 10px;
@@ -481,7 +375,7 @@ button.small { padding: 2px 9px; font-size: 12px; border-radius: 6px; }
 .chat-list {
   flex: 1;
   overflow-y: auto;
-  padding: 12px;
+  padding: 14px 12px;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -1311,15 +1205,15 @@ button.small { padding: 2px 9px; font-size: 12px; border-radius: 6px; }
    ============================================================ */
 .composer {
   flex-shrink: 0;
-  margin: 8px 10px 10px;
-  padding: 8px;
+  margin: 10px 12px 12px;
+  padding: 9px 10px;
   background: var(--panel-2);
   border: 1px solid var(--border);
   border-radius: 12px;
-  transition: border-color 150ms ease, box-shadow 150ms ease;
+  transition: border-color 150ms ease;
 }
-.composer:focus-within { border-color: var(--accent); box-shadow: var(--focus-ring); }
-.composer.chat:focus-within { border-color: var(--ai); }
+.composer:focus-within { border-color: var(--border); }
+.composer.chat:focus-within { border-color: var(--ai-soft); }
 .composer textarea {
   display: block;
   width: 100%;
@@ -1728,24 +1622,24 @@ button.small { padding: 2px 9px; font-size: 12px; border-radius: 6px; }
   flex: 1;
   min-width: 0;
   display: flex;
-  gap: 5px;
-  overflow-x: auto;
-  scrollbar-width: none;
-  padding-bottom: 1px;
+  flex-wrap: wrap;
+  gap: 4px;
 }
-.composer-modes::-webkit-scrollbar { display: none; }
 .mode-chip {
   white-space: nowrap;
   flex-shrink: 0;
-  padding: 4px 7px;
+  padding: 3px 6px;
+  gap: 3px;
+  font-size: 11px;
 }
+.mode-chip svg { width: 13px; height: 13px; }
 .composer-send {
   white-space: nowrap;
   flex-shrink: 0;
   padding: 7px 10px;
   letter-spacing: 0;
 }
-.composer-foot { gap: 10px; }
+.composer-foot { gap: 8px; }
 
 /* ---- 提示词库 ---- */
 .prompt-form {
@@ -1817,7 +1711,7 @@ button.primary, button:not([class]) { transition: filter 150ms ease, border-colo
 }
 
 /* ---- icon-only mode chips & mini icon buttons ---- */
-.mode-chip { padding: 4px 7px; gap: 4px; }
+.mode-chip { padding: 3px 6px; gap: 3px; }
 .mini.icon-only {
   padding: 4px 7px;
   display: inline-flex;
