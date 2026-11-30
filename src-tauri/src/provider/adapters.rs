@@ -159,7 +159,7 @@ async fn read_sse(
     let started = std::time::Instant::now();
     let mut buffer = String::new();
     let mut stream = Box::pin(stream);
-    let mut clean_eof = false; // 是否以对端干净关闭（Ok(None)）结束
+    let clean_eof;
     loop {
         match tokio::time::timeout(idle, stream.as_mut().next()).await {
             // Idle watchdog: connection alive but silent too long.

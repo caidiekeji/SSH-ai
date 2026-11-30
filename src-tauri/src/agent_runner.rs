@@ -474,6 +474,7 @@ pub async fn run_agent_task(
             command: format!("【执行计划】共 {} 步\n{}", plan.steps.len(), summary),
             description: "批准后，计划内的命令将不再逐条询问；标记为〔验收步骤〕的步骤断言全部通过才算任务完成。".to_string(),
             level: "yellow".to_string(),
+            step_id: None,
             full_text: None,
             host: ctx.host.clone(),
         };
@@ -1202,6 +1203,7 @@ async fn run_action(
             command: action.command.clone(),
             description: action.description.clone(),
             level: level.as_str().to_string(),
+            step_id: None,
             full_text: if action.kind == StepKind::Pty {
                 Some(action.command.clone())
             } else {
