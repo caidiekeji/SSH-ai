@@ -10,9 +10,15 @@ import type {
   ConnectionConfig,
   DiagnosisResult,
   ExpectSpec,
+  KeyConvertRequest,
+  KeyConvertResult,
+  KeyGenRequest,
+  KeyGenResult,
+  KeyInfo,
   ProviderProfile,
   ProviderSpec,
   RiskAssessment,
+  Transport,
   VerifyOutcome,
 } from "./types";
 
@@ -25,6 +31,8 @@ export const ipc = {
     auth: { kind: "password"; password: string } | { kind: "publickey"; key_path: string; passphrase: string | null };
     use_saved_password?: boolean;
     connection_id?: string;
+    /** Omitted = SSH (older callers). */
+    transport?: Transport;
   }) => invoke<{ sessionId: number }>("ssh_connect", { args }),
 
   sshDisconnect: (sessionId: number) => invoke<void>("ssh_disconnect", { sessionId }),
@@ -36,11 +44,16 @@ export const ipc = {
    * The UI calls this on startup to rebuild its tab strip.
    */
   listSessions: () =>
-    invoke<{ sessionId: number; host: string; username: string }[]>("list_sessions"),
+    invoke<{ sessionId: number; host: string; username: string; transport: string }[]>("list_sessions"),
 
   terminalWrite: (sessionId: number, bytes: Uint8Array) => {
+    // Chunked: building the binary string one char at a time is O(n²) and a
+    // spread over a multi-MB paste overflows the call stack.
     let bin = "";
-    for (const b of bytes) bin += String.fromCharCode(b);
+    const CHUNK = 0x8000;
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+    }
     const dataB64 = btoa(bin);
     return invoke<void>("terminal_write", { sessionId, dataB64 });
   },
@@ -123,6 +136,12 @@ export const ipc = {
   agentApprove: (runId: number, approved: boolean) =>
     invoke<void>("agent_approve", { runId, approved }),
 
+  /** Graded answer: approve / edit / reject-step / reject-run. */
+  agentApproveDecision: (
+    runId: number,
+    decision: "approve" | { edit: string } | "rejectStep" | "rejectRun",
+  ) => invoke<void>("agent_approve_decision", { runId, decision }),
+
   /** Stop a running agent task (also cancels the in-flight remote command). */
   agentRunStop: (runId: number) => invoke<void>("agent_run_stop", { runId }),
 
@@ -191,12 +210,18 @@ export const ipc = {
     invoke<{ autoGreen: boolean; agentExecTimeout: number; policy: AgentPolicy }>("get_agent_config"),
   setAgentConfig: (autoGreen: boolean, agentExecTimeout: number, policy?: AgentPolicy) =>
     invoke<void>("set_agent_config", { autoGreen, agentExecTimeout, policy: policy ?? null }),
+  // Nothing calls this from the UI any more: the BACKEND writes its own
+  // audit log on every terminal state, so a window reload cannot lose it.
+  // The command is kept for MCP / debugging; a failure is reported, not
+  // swallowed.
   saveAgentLog: (goal: string, status: string, steps: unknown) =>
-    invoke<string>("save_agent_log", { goal, status, steps }).catch(() => ""),
+    invoke<string>("save_agent_log", { goal, status, steps }),
 
   // ---- MCP server (external IDE integration) ----
-  getMcpConfig: () => invoke<{ enabled: boolean; port: number; token: string }>("get_mcp_config"),
-  setMcpConfig: (enabled: boolean, port: number) => invoke<void>("set_mcp_config", { enabled, port }),
+  getMcpConfig: () =>
+    invoke<{ enabled: boolean; port: number; token: string; allowFileWrite: boolean }>("get_mcp_config"),
+  setMcpConfig: (enabled: boolean, port: number, allowFileWrite?: boolean) =>
+    invoke<void>("set_mcp_config", { enabled, port, allowFileWrite: allowFileWrite ?? null }),
 
   // ---- AI system prompt (global, optional) ----
   // ---- Prompt library (multiple named prompts, bound to modes) ----
@@ -258,10 +283,22 @@ export const ipc = {
   // ---- SFTP (user-initiated file transfer) ----
   sftpDownload: (sessionId: number, remotePath: string) =>
     invoke<string>("sftp_download", { sessionId, remotePath }),
-  sftpUploadData: (sessionId: number, remotePath: string, dataB64: string) =>
-    invoke<string>("sftp_upload_data", { sessionId, remotePath, dataB64 }),
+  sftpUploadData: (
+    sessionId: number,
+    remotePath: string,
+    dataB64: string,
+    userAck: "approved",
+  ) => invoke<string>("sftp_upload_data", { sessionId, remotePath, dataB64, userAck }),
 
   // ---- Private key upload ----
   saveUploadedKey: (name: string, content: string) =>
     invoke<string>("save_uploaded_key", { name, content }),
+
+  // ---- Key tools (system ssh-keygen) ----
+  generateKeyPair: (req: KeyGenRequest) =>
+    invoke<KeyGenResult>("generate_key_pair", { req }),
+  inspectKeyFile: (path: string) => invoke<KeyInfo>("inspect_key_file", { path }),
+  convertKeyFormat: (req: KeyConvertRequest, oldPassphrase: string | null) =>
+    invoke<KeyConvertResult>("convert_key_format", { req, oldPassphrase }),
+  publicKeyOf: (path: string) => invoke<string>("public_key_of", { path }),
 };

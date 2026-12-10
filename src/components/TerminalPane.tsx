@@ -67,6 +67,8 @@ function TerminalHost({ sessionId, active }: { sessionId: number; active: boolea
   const hostRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  // Pending animation frame for the coalesced resize.
+  const rafRef = useRef<number | null>(null);
   const activeRef = useRef(active);
   activeRef.current = active;
   const tab = useStore((s) => s.tabs.find((t) => t.sessionId === sessionId));
@@ -181,23 +183,49 @@ function TerminalHost({ sessionId, active }: { sessionId: number; active: boolea
 
     // Keystrokes go straight to the PTY. The USER presses Enter physically.
     const dataSub = term.onData((data) => {
-      ipc.terminalWrite(sessionId, new TextEncoder().encode(data));
+      ipc
+        .terminalWrite(sessionId, new TextEncoder().encode(data))
+        .catch((e) => {
+          // A dropped keystroke must be VISIBLE, not a silent no-op.
+          setTabStatus(sessionId, "closed");
+          console.warn("terminal write failed", e);
+        });
     });
 
+    // Dragging a window edge fires the observer dozens of times per second;
+    // each call re-fits and re-sends the size. Only the SIZE CHANGE matters,
+    // and a failing fit() (0-column pane) must never reach the PTY.
+    let sentCols = 0;
+    let sentRows = 0;
     const resize = () => {
       if (!activeRef.current) return; // hidden tab: skip fit/resize
       try {
         fit.fit();
-        ipc.terminalResize(sessionId, term.cols, term.rows);
       } catch {
-        /* pane hidden */
+        return;
       }
+      if (term.cols < 2 || term.rows < 1) return;
+      if (term.cols === sentCols && term.rows === sentRows) return;
+      sentCols = term.cols;
+      sentRows = term.rows;
+      ipc.terminalResize(sessionId, term.cols, term.rows).catch(() => {});
     };
-    const ro = new ResizeObserver(resize);
-    if (hostRef.current) ro.observe(hostRef.current.parentElement ?? hostRef.current);
+    const ro = new ResizeObserver(() => {
+      // Coalesce a drag burst into one fit per animation frame.
+      if (rafRef.current !== null) return;
+      rafRef.current = window.requestAnimationFrame(() => {
+        rafRef.current = null;
+        resize();
+      });
+    });
+    if (hostRef.current) ro.observe(hostRef.current);
 
     return () => {
       ro.disconnect();
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
       writeSub.then((f) => f());
       blockSub.then((f) => f());
       statusSub.then((f) => f());

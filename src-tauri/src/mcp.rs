@@ -15,6 +15,11 @@ use tiny_http::{Header, Method, Response};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_OUTPUT_CHARS: usize = 8000;
+/// Hard cap on ONE request body. The transport is local, but any process on
+/// the machine can open this port: an unbounded `read_to_string` was a memory
+/// DoS, and the largest legitimate call (a 60 MiB upload as base64) fits
+/// comfortably below this.
+const MAX_BODY_BYTES: usize = 96 * 1024 * 1024;
 
 pub fn start(app: tauri::AppHandle) {
     std::thread::spawn(move || run_server(app));
@@ -34,8 +39,15 @@ fn run_server(app: tauri::AppHandle) {
         }
     };
     eprintln!("[mcp] listening on 127.0.0.1:{port}");
+    // One thread PER REQUEST: a tool call can block for minutes (exec_command
+    // timeout, diagnose streaming). Handling requests inline on this single
+    // loop made one slow call freeze initialize / tools/list for every IDE
+    // client — including the ones that were still connecting.
     for request in server.incoming_requests() {
-        let _ = handle_request(request, &app);
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let _ = handle_request(request, &app);
+        });
     }
 }
 
@@ -111,8 +123,40 @@ fn handle_request(mut request: tiny_http::Request, app: &tauri::AppHandle) -> Re
         return Ok(());
     }
 
-    let mut body = String::new();
-    request.as_reader().read_to_string(&mut body)?;
+    // ---- body, bounded ----
+    if let Some(len) = request
+        .headers()
+        .iter()
+        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("content-length"))
+        .and_then(|h| h.value.as_str().trim().parse::<usize>().ok())
+    {
+        if len > MAX_BODY_BYTES {
+            respond_json(
+                request,
+                413,
+                json!({ "error": "request body too large" }).to_string(),
+            );
+            return Ok(());
+        }
+    }
+    // `take` enforces the cap even when no Content-Length was sent.
+    let mut raw: Vec<u8> = Vec::new();
+    let read = {
+        use std::io::Read;
+        request
+            .as_reader()
+            .take((MAX_BODY_BYTES + 1) as u64)
+            .read_to_end(&mut raw)?
+    };
+    if read > MAX_BODY_BYTES {
+        respond_json(
+            request,
+            413,
+            json!({ "error": "request body too large" }).to_string(),
+        );
+        return Ok(());
+    }
+    let body = String::from_utf8_lossy(&raw).into_owned();
     let msg: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
         Err(e) => {
@@ -223,7 +267,7 @@ fn tools_json() -> Value {
     },
     {
         "name": "upload_file",
-        "description": "上传数据到远端文件（data_base64 为文件内容的 Base64 编码，≤60MB），将覆盖目标文件",
+        "description": "上传数据到远端文件（data_base64 为文件内容的 Base64 编码，≤60MB），将覆盖目标文件。⚠ 该工具会写远端文件，默认禁用：需在设置中开启 MCP 文件写入后才可使用，且仅允许写入 /tmp 下的路径",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -310,6 +354,7 @@ async fn run_tool(app: &tauri::AppHandle, name: &str, args: &Value) -> Result<St
                 auth,
                 use_saved_password: use_saved,
                 connection_id: conn_id,
+                transport: None,
             };
             let res = crate::commands::ssh_connect(st, conn_args).await?;
             Ok(serde_json::to_string_pretty(&res).unwrap_or_default())
@@ -357,7 +402,26 @@ async fn run_tool(app: &tauri::AppHandle, name: &str, args: &Value) -> Result<St
             let session_id = args.get("session_id").and_then(|v| v.as_u64()).ok_or("缺少 session_id")?;
             let remote_path = args.get("remote_path").and_then(|v| v.as_str()).ok_or("缺少 remote_path")?.to_string();
             let data_b64 = args.get("data_base64").and_then(|v| v.as_str()).ok_or("缺少 data_base64")?.to_string();
-            crate::commands::sftp_upload_data(st, session_id, remote_path, data_b64).await
+            // `exec_command` on this same channel is restricted to read-only
+            // commands, so an unguarded upload tool was a full remote
+            // code-execution bypass (`authorized_keys`, cron.d, profile.d).
+            // It stays closed unless the user opts in AND the target is a
+            // scratch path.
+            let write_enabled = {
+                let s = st.settings.lock().unwrap_or_else(|e| e.into_inner());
+                s.mcp_allow_file_write
+            };
+            if !write_enabled {
+                return Err(
+                    "已拒绝：MCP 文件上传默认禁用（与 exec_command 只读策略保持一致）。如确需使用，请在设置中开启 MCP 文件写入。".to_string(),
+                );
+            }
+            if !(remote_path.starts_with("/tmp/") || remote_path == "/tmp") {
+                return Err(format!(
+                    "已拒绝：MCP 仅允许写入 /tmp 下的路径（收到 {remote_path}）"
+                ));
+            }
+            crate::commands::sftp_upload_data(st, session_id, remote_path, data_b64, Some("approved")).await
         }
         "download_file" => {
             use base64::Engine;

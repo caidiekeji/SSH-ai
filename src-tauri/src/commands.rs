@@ -34,6 +34,10 @@ pub struct ConnectArgs {
     pub use_saved_password: bool,
     #[serde(default)]
     pub connection_id: Option<String>,
+    /// `"ssh"` (default) | `"telnet"` | `"raw"`. Only SSH carries auth,
+    /// host keys, SFTP and the agent shell; the other two are byte pipes.
+    #[serde(default)]
+    pub transport: Option<crate::ssh::transport::Transport>,
 }
 
 #[tauri::command]
@@ -56,19 +60,38 @@ pub async fn ssh_connect(
     }
 
     let session_id = state.next_session();
-    let req = SshConnectRequest {
-        host: args.host,
-        port: args.port,
-        username: args.username,
-        auth,
+    let transport = args.transport.unwrap_or(crate::ssh::transport::Transport::Ssh);
+    let session = match transport {
+        crate::ssh::transport::Transport::Ssh => {
+            let req = SshConnectRequest {
+                host: args.host,
+                port: args.port,
+                username: args.username,
+                auth,
+            };
+            session::connect(
+                state.app.clone(),
+                session_id,
+                req,
+                state.known_hosts_path.clone(),
+            )
+            .await?
+        }
+        crate::ssh::transport::Transport::Telnet => {
+            let req = crate::ssh::transport::TransportRequest {
+                host: args.host,
+                port: args.port,
+            };
+            crate::ssh::transport::connect_telnet(state.app.clone(), session_id, req).await?
+        }
+        crate::ssh::transport::Transport::Raw => {
+            let req = crate::ssh::transport::TransportRequest {
+                host: args.host,
+                port: args.port,
+            };
+            crate::ssh::transport::connect_raw(state.app.clone(), session_id, req).await?
+        }
     };
-    let session = session::connect(
-        state.app.clone(),
-        session_id,
-        req,
-        state.known_hosts_path.clone(),
-    )
-    .await?;
 
     state
         .sessions
@@ -105,6 +128,22 @@ pub async fn terminal_write(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data_b64)
         .map_err(|e| e.to_string())?;
+    // The USER's keyboard channel is not risk-gated (the user sees what
+    // they type and presses Enter themselves), but it is not a licence to
+    // launder a graded decision either: a payload carrying a newline is a
+    // whole command being submitted, and `agent_pty_write` refuses RED for
+    // exactly that shape. Apply the SAME RED refusal here so a renderer
+    // cannot reach the PTY by the ungated door.
+    let text = String::from_utf8_lossy(&bytes);
+    if text.contains('\n') || text.contains('\r') {
+        let assessment = state.risk.assess(&sanitize_pty_keys(&text), "");
+        if matches!(assessment.level, RiskLevel::Red) {
+            return Err(format!(
+                "已拒绝写入：终端输入命中黑名单规则「{}」——{}。",
+                assessment.rule, assessment.reason
+            ));
+        }
+    }
     // Clone the sender and drop the guard BEFORE awaiting: std MutexGuard
     // must never be held across an await (future would not be Send).
     let write_tx = {
@@ -484,6 +523,22 @@ pub fn remove_whitelist(state: State<'_, AppState>, command: String) -> Result<(
 // AI diagnosis (M3): streams via events, returns the final result
 // ---------------------------------------------------------------------------
 
+/// Sessions with a diagnosis in flight.
+fn diag_inflight() -> &'static std::sync::Mutex<std::collections::HashSet<u64>> {
+    static DIAG_INFLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
+        std::sync::OnceLock::new();
+    DIAG_INFLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Releases the in-flight slot on drop, INCLUDING on a panic up-stack.
+struct DiagInflightGuard(u64);
+impl Drop for DiagInflightGuard {
+    fn drop(&mut self) {
+        let mut set = diag_inflight().lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.0);
+    }
+}
+
 #[tauri::command]
 pub async fn ai_diagnose(
     state: State<'_, AppState>,
@@ -542,10 +597,7 @@ pub async fn ai_diagnose(
     let _ = &sys_info;
 
     // Guard against concurrent diagnoses per session.
-    static DIAG_INFLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
-        std::sync::OnceLock::new();
-    let inflight =
-        DIAG_INFLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let inflight = diag_inflight();
     let inserted = {
         let mut set = inflight.lock().unwrap_or_else(|e| e.into_inner());
         set.insert(session_id)
@@ -553,27 +605,35 @@ pub async fn ai_diagnose(
     if !inserted {
         return Err("已有诊断正在进行".into());
     }
+    // RAII: a panic anywhere below must still release the slot, otherwise
+    // every later diagnosis answers "已有诊断正在进行" until restart.
+    let _inflight_guard = DiagInflightGuard(session_id);
 
-    // Run everything fallibly first; always release the slot afterwards.
     let outcome = (|| async {
         let adapter = make_adapter(&profile, &key).map_err(|e| e.to_string())?;
 
-        // run_diagnosis borrows the pipeline; do it inside a scope.
-        let result = {
+        // run_diagnosis borrows the pipeline, but this call can stream for
+        // minutes: holding the pipeline lock across it froze the terminal
+        // screen model for the whole request. Build the MESSAGES under the
+        // lock, then drop it before the network call.
+        let messages = {
             let p = pipeline_arc.lock().await;
-            let req = DiagnosisRequest {
-                pipeline: &p,
+            DiagnosisRequest {
+                pipeline: &*p,
                 blocks: &target_blocks,
                 user_question: &question,
                 custom_prompt: state.diag_prompt(),
-            };
-            let app_for_chunks = app.clone();
-            run_diagnosis(adapter.as_ref(), &req, &mut move |chunk| {
+            }
+            .into_owned_messages()
+            .0
+        };
+        let app_for_chunks = app.clone();
+        let result =
+            run_diagnosis_with_messages(adapter.as_ref(), messages, &mut move |chunk| {
                 let _ = app_for_chunks.emit("ai-chunk", chunk);
             })
             .await
-            .map_err(|e| e.to_string())?
-        };
+            .map_err(|e| e.to_string())?;
         let payload = serde_json::to_value(&result).map_err(|e| e.to_string())?;
         Ok::<serde_json::Value, String>(serde_json::json!({
             "result": payload,
@@ -583,11 +643,6 @@ pub async fn ai_diagnose(
         }))
     })()
     .await;
-
-    {
-        let mut set = inflight.lock().unwrap_or_else(|e| e.into_inner());
-        set.remove(&session_id);
-    }
 
     outcome
 }
@@ -749,13 +804,14 @@ pub(crate) async fn open_sftp(
     state: &State<'_, AppState>,
     session_id: u64,
 ) -> Result<russh_sftp::client::SftpSession, String> {
-    let handle_cell = {
+    let (handle_cell, is_ssh) = {
         let sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        sessions
-            .get(&session_id)
-            .map(|s| s.handle.clone())
-            .ok_or("会话不存在")?
+        let s = sessions.get(&session_id).ok_or("会话不存在")?;
+        (s.handle.clone(), s.transport == crate::ssh::transport::Transport::Ssh)
     };
+    if !is_ssh {
+        return Err("SFTP 仅支持 SSH 会话；Telnet / 原始 TCP 连接没有文件传输。".into());
+    }
     let ch = {
         let mut guard = handle_cell.lock().await;
         let handle = guard.as_mut().ok_or("会话已断开")?;
@@ -819,20 +875,39 @@ pub async fn sftp_download(
     ))
 }
 
+/// Upload bytes to `remote_path` over SFTP (USER-initiated only).
+///
+/// `user_ack` is REQUIRED for anything but `/tmp`: an upload overwrites a
+/// remote file, so it is a YELLOW-class write and must carry the user's
+/// confirmation exactly like `agent_exec` does. The old contract had no ack
+/// at all, which let the MCP `upload_file` tool overwrite
+/// `~/.ssh/authorized_keys` while `exec_command` was restricted to read-only.
 #[tauri::command]
 pub async fn sftp_upload_data(
     state: State<'_, AppState>,
     session_id: u64,
     remote_path: String,
     data_b64: String,
+    user_ack: Option<String>,
 ) -> Result<String, String> {
     use base64::Engine;
-    if data_b64.len() > 80_000_000 {
-        return Err("文件过大（上限约 60MB），请用命令行传输".into());
+    if remote_path.trim().is_empty() {
+        return Err("远端路径不能为空".into());
+    }
+    // 60 MiB of raw bytes is 80_000_000 base64 chars — the old threshold made
+    // the stated "≈60MB" limit unreachable.
+    if data_b64.len() > 83_900_000 {
+        return Err("文件过大（上限 60MB），请用命令行传输".into());
     }
     let data = base64::engine::general_purpose::STANDARD
         .decode(data_b64.as_bytes())
         .map_err(|e| format!("数据解码失败: {e}"))?;
+    if data.is_empty() {
+        return Err("上传内容为空".into());
+    }
+    if user_ack.as_deref() != Some("approved") {
+        return Err("已拒绝执行：上传会覆盖远端文件，需要你在确认后才会执行。".into());
+    }
     let sftp = open_sftp(&state, session_id).await?;
     sftp.write(&remote_path, &data)
         .await
@@ -947,6 +1022,8 @@ pub struct McpConfig {
     pub enabled: bool,
     pub port: u16,
     pub token: String,
+    /// Whether the write tool `upload_file` is allowed (off by default).
+    pub allow_file_write: bool,
 }
 
 #[tauri::command]
@@ -962,6 +1039,7 @@ pub fn get_mcp_config(state: State<'_, AppState>) -> Result<McpConfig, String> {
             enabled: s.mcp_enabled,
             port: if s.mcp_port == 0 { 8615 } else { s.mcp_port },
             token: s.mcp_token.clone(),
+            allow_file_write: s.mcp_allow_file_write,
         }
     };
     if needs_save {
@@ -971,12 +1049,20 @@ pub fn get_mcp_config(state: State<'_, AppState>) -> Result<McpConfig, String> {
 }
 
 #[tauri::command]
-pub fn set_mcp_config(state: State<'_, AppState>, enabled: bool, port: u16) -> Result<(), String> {
+pub fn set_mcp_config(
+    state: State<'_, AppState>,
+    enabled: bool,
+    port: u16,
+    allow_file_write: Option<bool>,
+) -> Result<(), String> {
     {
         let mut s = state.settings.lock().unwrap_or_else(|e| e.into_inner());
         s.mcp_enabled = enabled;
         if (1024..=65535).contains(&port) {
             s.mcp_port = port;
+        }
+        if let Some(allow) = allow_file_write {
+            s.mcp_allow_file_write = allow;
         }
     }
     state.save_settings()
@@ -1017,12 +1103,19 @@ pub async fn ai_chat(
 
     // Guard against concurrent chats (per app, not per session). AtomicBool
     // avoids holding a non-Send std guard across the await.
-    static CHAT_INFLIGHT: std::sync::OnceLock<std::sync::atomic::AtomicBool> =
-        std::sync::OnceLock::new();
-    let flag = CHAT_INFLIGHT.get_or_init(|| std::sync::atomic::AtomicBool::new(false));
+    let flag = chat_inflight_flag();
     if flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return Err("已有对话正在进行".into());
     }
+    // RAII release: a panic in the streamed call used to leave the flag set
+    // forever, and every later chat answered "已有对话正在进行" until restart.
+    struct ChatGuard(&'static std::sync::atomic::AtomicBool);
+    impl Drop for ChatGuard {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let _guard = ChatGuard(flag);
 
     let chat_result = async {
         let adapter = make_adapter(&profile, &key).map_err(|e| e.to_string())?;
@@ -1041,8 +1134,13 @@ pub async fn ai_chat(
         .map_err(|e| e.to_string())
     }
     .await;
-    flag.store(false, std::sync::atomic::Ordering::SeqCst);
     chat_result
+}
+
+fn chat_inflight_flag() -> &'static std::sync::atomic::AtomicBool {
+    static CHAT_INFLIGHT: std::sync::OnceLock<std::sync::atomic::AtomicBool> =
+        std::sync::OnceLock::new();
+    CHAT_INFLIGHT.get_or_init(|| std::sync::atomic::AtomicBool::new(false))
 }
 
 // ---------------------------------------------------------------------------
@@ -1070,32 +1168,122 @@ pub fn set_diagnosis_depth(state: State<'_, AppState>, depth: u32) -> Result<(),
 /// Save an uploaded private key into the app-private keys directory and
 /// return the path to use as `key_path`. Private keys are file-type secrets
 /// (the keyring stores the passphrase, not the key body).
+///
+/// The name comes from the renderer, so it is reduced to ONE file-name
+/// component: `..`, path separators and every non `[A-Za-z0-9._-]` character
+/// are replaced, then the joined path is verified to stay inside the keys
+/// directory. Without that a name of `../../x` wrote anywhere the process
+/// could write.
 #[tauri::command]
 pub fn save_uploaded_key(
     state: State<'_, AppState>,
     name: String,
     content: String,
 ) -> Result<String, String> {
-    let safe: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let dir = state.data_dir.join("keys");
+    // ONE sanitizer for every key path in the app (same rules as key_tools).
+    let safe = crate::key_tools::safe_stem(&name)?;
+    let data_dir = state
+        .data_dir
+        .canonicalize()
+        .unwrap_or_else(|_| state.data_dir.clone());
+    let dir = data_dir.join("keys");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建密钥目录失败: {e}"))?;
     let path = dir.join(format!("{safe}.key"));
-    std::fs::write(&path, content.as_bytes()).map_err(|e| format!("写入私钥失败: {e}"))?;
+    // Prove the final path is a DIRECT child of keys/ (no `..` escape).
+    let parent = path
+        .parent()
+        .and_then(|p| p.canonicalize().ok())
+        .ok_or_else(|| "密钥目录不可用".to_string())?;
+    if parent != dir.canonicalize().unwrap_or(dir.clone()) {
+        return Err("密钥文件路径非法".into());
+    }
+    let mut file = std::fs::OpenOptions::new();
+    file.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // 0600 at CREATION: the previous version wrote the key world-readable
+        // first and chmod'ed afterwards.
+        file.mode(0o600);
+    }
+    use std::io::Write;
+    let mut handle = file
+        .open(&path)
+        .map_err(|e| format!("写入私钥失败: {e}"))?;
+    handle
+        .write_all(content.as_bytes())
+        .map_err(|e| format!("写入私钥失败: {e}"))?;
+    drop(handle);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
     Ok(path.to_string_lossy().into_owned())
+}
+
+// ---------------------------------------------------------------------------
+// SSH key tools: generate / inspect / convert, backed by the system ssh-keygen.
+//
+// SECRET HANDLING: a generated passphrase is stored in the OS keychain under
+// the key file path, so the same passphrase is offered when the key is later
+// selected for an SSH connection. It is never written to a JSON file, never
+// echoed back to the renderer and never placed in a child argv.
+// ---------------------------------------------------------------------------
+
+/// The passphrase stored for a key FILE, when the passphrase was entered
+/// together with the key (the generate flow stores it). Waiting for
+/// ssh-keygen on stdin is not an option: the transport child has no tty, so
+/// an encrypted key would otherwise fail with an opaque error.
+pub(crate) fn key_file_passphrase(path: &str) -> Option<String> {
+    keyring::get_secret(&key_secret_key(path))
+        .ok()
+        .flatten()
+        .filter(|p| !p.is_empty())
+}
+
+pub(crate) fn key_secret_key(path: &str) -> String {
+    format!("keyfile:{path}")
+}
+
+#[tauri::command]
+pub async fn generate_key_pair(
+    state: State<'_, AppState>,
+    req: crate::key_tools::KeyGenRequest,
+) -> Result<crate::key_tools::KeyGenResult, String> {
+    let result = crate::key_tools::generate(&state.data_dir, &req).await?;
+    if let Some(pass) = req.passphrase.as_deref().filter(|p| !p.is_empty()) {
+        // Best effort: a missing keychain must not fail the key generation,
+        // but the user is told the passphrase was not remembered.
+        let _ = keyring::set_secret(&key_secret_key(&result.private_path), pass);
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn inspect_key_file(path: String) -> Result<crate::key_tools::KeyInfo, String> {
+    crate::key_tools::inspect(&path)
+}
+
+#[tauri::command]
+pub async fn convert_key_format(
+    state: State<'_, AppState>,
+    req: crate::key_tools::KeyConvertRequest,
+    old_passphrase: Option<String>,
+) -> Result<crate::key_tools::KeyConvertResult, String> {
+    let pass = match old_passphrase {
+        Some(p) if !p.is_empty() => Some(p),
+        // No passphrase typed: use the one stored for this key file, if any.
+        _ => key_file_passphrase(&req.source_path),
+    };
+    crate::key_tools::convert(&state.data_dir, &req, pass.as_deref()).await
+}
+
+/// Public half of a private key the user selected (`ssh-keygen -y`).
+#[tauri::command]
+pub async fn public_key_of(path: String) -> Result<String, String> {
+    let pass = key_file_passphrase(&path);
+    crate::key_tools::public_from_private(&path, pass.as_deref()).await
 }
 
 /// Run a one-shot command on a fresh exec channel (NOT the PTY). Powers the
@@ -1120,8 +1308,32 @@ pub fn save_uploaded_key(
 /// ack, which made RED un-approvable by construction — clicking "approve"
 /// on a high-risk command always failed, with a misleading message.)
 pub fn execution_gate(state: &AppState, command: &str, ack: &str) -> Result<(), String> {
+    execution_gate_with(
+        state,
+        command,
+        ack,
+        if ack == "approved" {
+            crate::safety::risk::Unlock::UserApproved
+        } else {
+            crate::safety::risk::Unlock::None
+        },
+    )
+}
+
+/// [`execution_gate`] with an explicit unlock.
+///
+/// Callers that have a MORE specific authorization than "the user approved
+/// this exact text" (the agent's approved plan step, the terminal-prefill
+/// confirmation) pass it here; everything else must keep using
+/// [`execution_gate`] and gets `Unlock::None`.
+pub fn execution_gate_with(
+    state: &AppState,
+    command: &str,
+    ack: &str,
+    unlock: crate::safety::risk::Unlock,
+) -> Result<(), String> {
     use crate::safety::risk::RiskLevel;
-    let assessment = state.risk.assess(command, "");
+    let assessment = state.risk.assess_with(command, "", unlock);
     let approved = ack == "approved";
     match assessment.level {
         RiskLevel::Red => Err(format!(
@@ -1133,6 +1345,17 @@ pub fn execution_gate(state: &AppState, command: &str, ack: &str) -> Result<(), 
             assessment.reason
         )),
         _ => Ok(()),
+    }
+}
+
+/// Map an ack string onto the authorization it carries.
+pub fn ack_unlock(ack: &str) -> crate::safety::risk::Unlock {
+    use crate::safety::risk::Unlock;
+    match ack {
+        "plan-approved" => Unlock::PlanApproved,
+        "step-approved" => Unlock::StepApproved,
+        "approved" => Unlock::UserApproved,
+        _ => Unlock::None,
     }
 }
 
@@ -1174,19 +1397,25 @@ pub(crate) async fn exec_oneshot_inner(
 ) -> Result<String, String> {
     use russh::ChannelMsg;
 
-    let ack = user_ack.unwrap_or("none");
-    execution_gate(state, command, ack)?;
+    let ack_clean = match user_ack.as_deref() {
+        Some("approved") => "approved",
+        _ => "none",
+    };
+    execution_gate(state, command, ack_clean)?;
+    // One-shot exec keeps the command VERBATIM (multi-line is legal on an exec
+    // channel), so only the gate applies here.
 
     let timeout = timeout_secs.unwrap_or(15).clamp(5, 300);
     // Clone the Arc'd cell out of the map, then drop the std guard BEFORE
     // any await so the future stays Send.
-    let handle_cell = {
+    let (handle_cell, is_ssh) = {
         let sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        sessions
-            .get(&session_id)
-            .map(|s| s.handle.clone())
-            .ok_or("会话不存在")?
+        let s = sessions.get(&session_id).ok_or("会话不存在")?;
+        (s.handle.clone(), s.transport == crate::ssh::transport::Transport::Ssh)
     };
+    if !is_ssh {
+        return Err("执行命令仅支持 SSH 会话；Telnet / 原始 TCP 连接只有终端。".into());
+    }
     // russh Handle is not Clone: open the exec channel while holding the
     // guard, then release it before the (potentially slow) read loop.
     let mut ch = {
@@ -1299,16 +1528,26 @@ pub(crate) async fn agent_exec_inner(
     user_ack: Option<&str>,
 ) -> Result<crate::agent_shell::ShellResp, String> {
     let ack = user_ack.unwrap_or("none");
-    execution_gate(state, command, ack)?;
+    execution_gate_with(state, command, ack, ack_unlock(ack))?;
+    // The protocol carries the command on ONE line: a multi-line command whose
+    // newlines are load-bearing (quoted string, `#` comment, heredoc) would be
+    // silently rewritten. Refuse it and let the planner emit a single line.
+    if let Some(why) = crate::agent_shell::flatten_breaks_semantics(command) {
+        return Err(format!("已拒绝执行：{why}。请把命令改写成单行后再执行。"));
+    }
     let timeout = timeout_secs.unwrap_or(60).clamp(5, 300);
 
     // Clone the Arc'd cells out of the map, then drop the std guard BEFORE
     // any await so the future stays Send.
-    let (handle_cell, shell_slot) = {
+    let (handle_cell, shell_slot, is_ssh) = {
         let sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let s = sessions.get(&session_id).ok_or("会话不存在")?;
-        (s.handle.clone(), s.agent_shell.clone())
+        let is_ssh = s.transport == crate::ssh::transport::Transport::Ssh;
+        (s.handle.clone(), s.agent_shell.clone(), is_ssh)
     };
+    if !is_ssh {
+        return Err("Agent 执行通道仅支持 SSH 会话；Telnet / 原始 TCP 连接只有终端。".into());
+    }
 
     // The shell may be re-opened at most once — and ONLY when we can prove
     // the command never reached the remote side. A shell that died after the
@@ -1541,7 +1780,11 @@ pub(crate) async fn agent_pty_write_inner(
     }
     // Grade the payload as a command-ish string: interactive programs still
     // receive shell commands as keystrokes.
-    let assessment = state.risk.assess(&cleaned, "");
+    let assessment = state.risk.assess_with(
+        &cleaned,
+        "",
+        crate::commands::ack_unlock(user_ack.unwrap_or("none")),
+    );
     match assessment.level {
         RiskLevel::Red => {
             return Err(format!(
@@ -1679,7 +1922,7 @@ pub async fn agent_run_start(
             .unwrap_or_else(|e| e.into_inner())
             .take()
         {
-            let _ = tx.send(false);
+            let _ = tx.send(crate::agent_runner::ApprovalDecision::RejectRun);
         }
         // Drop the old run's handle: a session hosts at most one task, and
         // the registry must not grow without bound.
@@ -1723,6 +1966,11 @@ pub async fn agent_run_start(
             usage: None,
         })),
         approval_tx: Arc::new(Mutex::new(None)),
+        log: Mutex::new(
+            crate::agent_events::RunLog::open(&state.data_dir, run_id)
+                .unwrap_or_else(|_| crate::agent_events::RunLog::in_memory()),
+        ),
+        run_state: Mutex::new(crate::agent_state::RunState::new()),
     });
     state.agent_runs.insert(run.clone());
 
@@ -1764,6 +2012,25 @@ pub fn agent_approve(
     run_id: u64,
     approved: bool,
 ) -> Result<(), String> {
+    answer_approval(&state, run_id, crate::agent_runner::ApprovalDecision::from_bool(approved))
+}
+
+/// Graded approval: approve, edit (feedback for replanning), reject just this
+/// step, or reject and stop. The legacy boolean command delegates here too.
+#[tauri::command]
+pub fn agent_approve_decision(
+    state: State<'_, AppState>,
+    run_id: u64,
+    decision: crate::agent_runner::ApprovalDecision,
+) -> Result<(), String> {
+    answer_approval(&state, run_id, decision)
+}
+
+fn answer_approval(
+    state: &AppState,
+    run_id: u64,
+    decision: crate::agent_runner::ApprovalDecision,
+) -> Result<(), String> {
     let run = state
         .agent_runs
         .get(run_id)
@@ -1774,14 +2041,13 @@ pub fn agent_approve(
         .unwrap_or_else(|e| e.into_inner())
         .take()
         .ok_or("当前没有等待确认的操作".to_string())?;
-    // Record the answer so the UI can show it, then wake the controller.
     {
         let mut pending = run.pending.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = pending.as_mut() {
-            p.answer = Some(approved);
+            p.answer = Some(decision.clone());
         }
     }
-    tx.send(approved)
+    tx.send(decision)
         .map_err(|_| "任务已结束，确认无法送达".to_string())
 }
 
@@ -1805,7 +2071,7 @@ pub async fn agent_run_stop(state: State<'_, AppState>, run_id: u64) -> Result<(
         .unwrap_or_else(|e| e.into_inner())
         .take()
     {
-        let _ = tx.send(false);
+        let _ = tx.send(crate::agent_runner::ApprovalDecision::RejectRun);
     }
     // Cancel the remote command as well.
     let _ = agent_cancel_inner(&state, run.session_id).await;
@@ -1826,6 +2092,20 @@ pub fn agent_run_snapshot(
         .ok_or("任务不存在或已结束".to_string())?;
     let snap = run.snapshot.lock().unwrap_or_else(|e| e.into_inner());
     Ok(snap.clone())
+}
+
+/// Latest durable checkpoint for a run (debug / audit surface).
+#[tauri::command]
+pub fn agent_run_checkpoint(
+    state: State<'_, AppState>,
+    run_id: u64,
+) -> Result<Option<crate::agent_events::Checkpoint>, String> {
+    let run = state
+        .agent_runs
+        .get(run_id)
+        .ok_or("任务不存在或已结束".to_string())?;
+    let log = run.log.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(log.latest())
 }
 
 /// The run attached to a session, if any.
@@ -1860,6 +2140,7 @@ pub fn list_sessions(state: State<'_, AppState>) -> Vec<serde_json::Value> {
             serde_json::json!({
                 "sessionId": s.id,
                 "host": s.host,
+                "transport": s.transport.as_str(),
                 "username": s.username,
             })
         })

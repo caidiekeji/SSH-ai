@@ -21,6 +21,7 @@ enum State {
 }
 
 /// Incremental ANSI filter: feed raw bytes, get plain text out.
+#[derive(Clone)]
 pub struct AnsiNormalizer {
     state: State,
     stats: AnsiStats,
@@ -107,6 +108,7 @@ impl AnsiNormalizer {
 /// Consuming design: `feed`/`flush_partial` RETURN completed lines; no
 /// internal archive is kept (the old self.lines copy grew without bound
 /// because nothing ever called take_lines — the screen buffer owns history).
+#[derive(Clone)]
 pub struct LineAssembler {
     current: Vec<u8>,
     pending_cr: bool,

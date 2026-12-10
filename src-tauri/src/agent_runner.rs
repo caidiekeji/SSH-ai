@@ -39,7 +39,7 @@ use crate::provider::adapters::Usage;
 use crate::provider::make_adapter;
 use crate::safety::risk::RiskLevel as EngineRiskLevel;
 use crate::state::AppState;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -75,7 +75,7 @@ pub const MAX_TOKENS: u32 = 400_000;
 // ---------------------------------------------------------------------------
 
 /// One step of the run, as rendered by the Agent card.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StepRecord {
     pub no: u32,
@@ -93,28 +93,66 @@ pub struct StepRecord {
 }
 
 /// The approval request shown to the user.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalRequest {
     pub command: String,
     pub description: String,
     pub level: String,
+    /// Plan step this approval belongs to, when it came from the plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<u32>,
     /// Full payload for a pty write (never truncated).
     pub full_text: Option<String>,
     /// Host the command will run on — the approval must say WHERE.
     pub host: String,
 }
 
-/// A pending approval, answered by `agent_approve`.
+/// How the user answered an approval request.
+///
+/// The old boolean collapsed "reject this step, try another way" into
+/// "stop everything", so the model never got a chance to recover. `Edit`
+/// re-assesses the edited command through the same policy gate.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalDecision {
+    /// Run the command as requested.
+    Approve,
+    /// Re-run the policy gate on this replacement command.
+    Edit(String),
+    /// Refuse this step only; the controller replans.
+    RejectStep,
+    /// Refuse and stop the whole run.
+    RejectRun,
+}
+
+impl ApprovalDecision {
+    /// Legacy boolean entry point: `true` = approve, `false` = reject run.
+    pub fn from_bool(approved: bool) -> Self {
+        if approved {
+            Self::Approve
+        } else {
+            Self::RejectRun
+        }
+    }
+
+    /// Never persist a pending decision as "approved" after a restart:
+    /// authorization must be granted in the session that uses it.
+    pub fn is_approved(&self) -> bool {
+        matches!(self, Self::Approve)
+    }
+}
+
+/// A pending approval, answered by `agent_approve` / `agent_approve_decision`.
 #[derive(Debug, Clone)]
 pub struct PendingApproval {
     pub request: ApprovalRequest,
     /// `None` = the user rejected it.
-    pub answer: Option<bool>,
+    pub answer: Option<ApprovalDecision>,
 }
 
 /// Structured work memory fed back to the planner on every step.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentMemory {
     /// Live cwd of the agent's own shell.
@@ -128,7 +166,7 @@ pub struct AgentMemory {
 }
 
 /// The lifecycle state of a run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RunStatus {
     Running,
@@ -140,7 +178,7 @@ pub enum RunStatus {
 }
 
 /// The full snapshot of a run — everything the frontend renders.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunSnapshot {
     pub run_id: u64,
@@ -193,7 +231,11 @@ pub struct AgentRun {
     /// Latest snapshot, so a reloaded UI can reattach to a running task.
     pub snapshot: Arc<Mutex<RunSnapshot>>,
     /// Channel used to wake the loop when the user answers an approval.
-    pub approval_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<bool>>>>,
+    pub approval_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<ApprovalDecision>>>>,
+    /// Append-only event log + latest checkpoint for this run.
+    pub log: Mutex<super::agent_events::RunLog>,
+    /// Mirrors the controller's authoritative state for checkpoint writes.
+    pub run_state: Mutex<super::agent_state::RunState>,
 }
 
 impl AgentRun {
@@ -310,15 +352,9 @@ pub async fn run_agent_task(
 
     // The Planner needs the agent shell's LIVE cwd: the connect-time probe
     // ran in the USER'S PTY channel and never saw the agent's own `cd`.
+    // `pwd` is GREEN, so no authorization is needed here.
     let mut agent_cwd = String::new();
-    match crate::commands::exec_oneshot_inner(
-        &state,
-        ctx.session_id,
-        "pwd",
-        Some(10),
-        Some("approved"),
-    )
-    .await
+    match crate::commands::exec_oneshot_inner(&state, ctx.session_id, "pwd", Some(10), None).await
     {
         Ok(out) => {
             agent_cwd = out
@@ -337,7 +373,7 @@ pub async fn run_agent_task(
     }
 
     let started = Instant::now();
-    let mut llm_calls: u32 = 0;
+    let mut run_state = super::agent_state::RunState::new();
 
     // Resolve the model adapter ONCE for the whole task. Rebuilding it per
     // call re-read the API key from the OS Keychain every time.
@@ -356,7 +392,7 @@ pub async fn run_agent_task(
     };
 
     // --- PLANNER ---------------------------------------------------------
-    llm_calls += 1;
+    run_state.transition(super::agent_state::RunEvent::LlmCalled);
     let plan: AgentPlan = match call_plan(&state, &ctx, adapter.as_ref(), &agent_cwd).await {
         Ok((p, u)) => {
             if let Some(u) = u {
@@ -386,6 +422,14 @@ pub async fn run_agent_task(
         );
     }
     snapshot.plan = Some(plan.clone());
+    sync_state(&run, &run_state);
+    record_event(
+        &run,
+        &run_state,
+        &snapshot,
+        "plan_ready",
+        &format!("生成 {} 步计划，验收步骤 {}", plan.steps.len(), acceptance_count(&plan)),
+    );
     publish(&app, &run, &snapshot);
 
     // --- POLICY: the whole-plan approval gate ---------------------------
@@ -395,6 +439,11 @@ pub async fn run_agent_task(
     // exactly like "逐条确认".
     let mut plan_approved = false;
     let mut approved_commands: HashSet<String> = HashSet::new();
+    // RED commands the USER accepted verbatim (plan step / one-off step). An
+    // accepted `sudo systemctl restart nginx` is legitimately Red, but with
+    // no unlock the gate could never let it run and the planner had no way to
+    // recover — it just retried and burned the budget.
+    let mut approved_red: HashSet<String> = HashSet::new();
 
     if agent_policy::is_plan_approval_required(ctx.policy, plan_approved) {
         let summary = plan
@@ -424,10 +473,11 @@ pub async fn run_agent_task(
             command: format!("【执行计划】共 {} 步\n{}", plan.steps.len(), summary),
             description: "批准后，计划内的命令将不再逐条询问；标记为〔验收步骤〕的步骤断言全部通过才算任务完成。".to_string(),
             level: "yellow".to_string(),
+            step_id: None,
             full_text: None,
             host: ctx.host.clone(),
         };
-        let ok = match request_approval(&app, &run, &mut snapshot, request).await {
+        let decision = match request_approval(&app, &run, &mut snapshot, request).await {
             Some(v) => v,
             None => {
                 // Cancelled while waiting for the answer.
@@ -441,7 +491,7 @@ pub async fn run_agent_task(
                 );
             }
         };
-        if !ok {
+        if !decision.is_approved() {
             return finish(
                 &app,
                 &state,
@@ -453,17 +503,21 @@ pub async fn run_agent_task(
         }
         plan_approved = true;
         for s in &plan.steps {
-            approved_commands.insert(s.command.clone());
+            let identity = crate::safety::risk::approval_key(&s.command);
+            // The user just read and approved this command verbatim. A Red
+            // classification (e.g. `sudo …`) that came ONLY from the shell
+            // wrapper is released; a disk-level rule is not (see `Unlock`).
+            if matches!(state.risk.assess(&s.command, "").level, EngineRiskLevel::Red) {
+                approved_red.insert(identity.clone());
+            }
+            approved_commands.insert(identity);
         }
     }
 
     // --- Executor state ---------------------------------------------------
-    let mut step_no: u32 = 0;
-    let mut verified_count: u32 = 0;
-    let mut assert_count: u32 = 0;
     let mut executed: Vec<AgentStepIn> = Vec::new();
     let mut acceptance_state = AcceptanceState {
-        passed_step_ids: HashSet::new(),
+        passed_step_ids: HashMap::new(),
         reactive_passed_ids: HashSet::new(),
         last_pass_at: -1,
         last_fail_at: -1,
@@ -507,10 +561,10 @@ pub async fn run_agent_task(
     let mut failed_ids: HashSet<u32> = HashSet::new();
     let mut skipped_ids: HashSet<u32> = HashSet::new();
     let mut queue: Vec<PlanStep> = plan.steps.clone();
-    let mut mode_reactive = false;
+    use super::agent_state::Phase;
 
-    while !mode_reactive {
-        if step_no >= MAX_STEPS {
+    while run_state.phase == Phase::Planning || run_state.phase == Phase::Executing {
+        if run_state.step_no >= MAX_STEPS {
             break;
         }
         if run.is_cancelled() {
@@ -543,7 +597,9 @@ pub async fn run_agent_task(
                 // No more runnable planned steps. If a step actually failed,
                 // switch to reactive replanning; otherwise the plan simply
                 // finished (fall through to the final gate).
-                mode_reactive = !failed_ids.is_empty();
+                if !failed_ids.is_empty() {
+                    run_state.phase = Phase::Replanning;
+                }
                 break;
             }
         };
@@ -559,14 +615,13 @@ pub async fn run_agent_task(
             &state,
             &run,
             &mut snapshot,
-            &mut step_no,
-            &mut verified_count,
-            &mut assert_count,
+            &mut run_state,
             &mut executed,
             &mut acceptance_state,
             &ctx,
             &mut plan_approved,
             &approved_commands,
+            &approved_red,
             &acceptance_pairs,
             Action {
                 command: plan_step.command.clone(),
@@ -627,11 +682,13 @@ pub async fn run_agent_task(
                             &acceptance_commands,
                         )
                     {
-                        acceptance_state.passed_step_ids.insert(plan_step.id);
+                        // credit() records WHEN the proof happened: freshness is per step,
+                        // so a later pass on another step cannot revive it.
+                        acceptance_state.credit(plan_step.id, this_step as i64);
                     }
                 } else {
                     failed_ids.insert(plan_step.id);
-                    mode_reactive = true; // reality diverged → let the model re-decide
+                    run_state.phase = Phase::Replanning;
                 }
             }
         }
@@ -640,20 +697,19 @@ pub async fn run_agent_task(
     // If the plan ran but the acceptance criteria are NOT satisfied, let the
     // model add a verification step (self-correction) before we declare
     // failure.
-    if !mode_reactive && !agent_policy::is_acceptance_satisfied(&acceptance_ids, &acceptance_state)
+    if run_state.phase != Phase::Replanning
+        && !agent_policy::is_acceptance_satisfied(&acceptance_ids, &acceptance_state)
     {
-        mode_reactive = true;
+        run_state.phase = Phase::Replanning;
     }
 
     // ---- Phase 2: reactive replanning (observe → decide → act) ----
     let mut require_verification = false;
-    let mut recovery_fails: u32 = 0;
-    // This path never consumes a step, so MAX_STEPS does NOT protect it —
-    // without this counter a model that keeps answering "done" would spin
-    // here forever, burning one LLM call per iteration.
-    let mut unproven_done: u32 = 0;
+    // The counters that used to be here now live in `run_state`; a `done`
+    // claim that carries no evidence increments `unproven_done` so MAX_STEPS
+    // cannot be bypassed by a model that never executes anything.
 
-    while mode_reactive && step_no < MAX_STEPS {
+    while run_state.phase == Phase::Replanning && run_state.step_no < MAX_STEPS {
         if run.is_cancelled() {
             return finish(
                 &app,
@@ -665,7 +721,7 @@ pub async fn run_agent_task(
             );
         }
         if agent_policy::is_over_budget(
-            llm_calls,
+            run_state.llm_calls,
             MAX_LLM_CALLS,
             started.elapsed().as_millis() as u64,
             MAX_WALL_MS,
@@ -677,7 +733,8 @@ pub async fn run_agent_task(
                 &mut snapshot,
                 RunStatus::Failed,
                 &format!(
-                    "任务超出预算（模型调用 {llm_calls}/{MAX_LLM_CALLS} 次，用时 {}s），任务中止。请人工核对。",
+                    "任务超出预算（模型调用 {}/{MAX_LLM_CALLS} 次，用时 {}s），任务中止。请人工核对。",
+                    run_state.llm_calls,
                     started.elapsed().as_secs()
                 ),
             );
@@ -700,7 +757,7 @@ pub async fn run_agent_task(
             }
         }
 
-        let goal_with_memory = agent_policy::build_goal_with_memory(
+        let mut goal_with_memory = agent_policy::build_goal_with_memory(
             &ctx.goal,
             &snapshot.memory.cwd,
             &snapshot.memory.facts,
@@ -710,8 +767,11 @@ pub async fn run_agent_task(
         let history = agent_policy::trim_history(&executed, HISTORY_CHAR_BUDGET, |h| {
             h.command.len() + h.output.len() + h.description.len() + 80
         });
+        // Dropped steps still leave a one-line conclusion: the planner must
+        // not lose the earliest failure just because the window slid past it.
+        goal_with_memory.push_str(&agent_policy::history_trace(&executed, &history));
 
-        llm_calls += 1;
+        run_state.transition(super::agent_state::RunEvent::LlmCalled);
         let out: AgentStepOut = match call_step(
             &state,
             &ctx,
@@ -757,8 +817,8 @@ pub async fn run_agent_task(
         if (out.action != "done" && out.action != "giveup" && out.action != "pty" && !has_command)
             || (has_command && out.command.as_deref().unwrap_or("").trim().is_empty())
         {
-            recovery_fails += 1;
-            if recovery_fails >= MAX_RECOVERY_FAILS {
+            run_state.transition(super::agent_state::RunEvent::RecoveryFailed);
+            if run_state.recovery_fails >= MAX_RECOVERY_FAILS {
                 return finish(
                     &app,
                     &state,
@@ -774,25 +834,27 @@ pub async fn run_agent_task(
         if out.action == "done" {
             let acceptance_ok =
                 agent_policy::is_acceptance_satisfied(&acceptance_ids, &acceptance_state);
-            let verdict =
-                agent_policy::judge_done_claim(acceptance_ok, unproven_done, MAX_UNPROVEN_DONE);
-            if verdict.accept {
-                return finish(&app, &state, &run, &mut snapshot, RunStatus::Done, "");
+            let verdict = run_state.judge_done(acceptance_ok, MAX_UNPROVEN_DONE);
+            match verdict {
+                super::agent_state::DoneVerdict::Finish(status) => {
+                    return finish(&app, &state, &run, &mut snapshot, status, "");
+                }
+                super::agent_state::DoneVerdict::Abort => {
+                    return finish(
+                        &app,
+                        &state,
+                        &run,
+                        &mut snapshot,
+                        RunStatus::Failed,
+                        &format!(
+                            "模型连续 {} 次声称任务完成，但始终没有通过验收断言，任务中止。请人工核对。",
+                            run_state.unproven_done
+                        ),
+                    );
+                }
+                super::agent_state::DoneVerdict::RequireVerification => {}
             }
-            require_verification = verdict.require_verification;
-            unproven_done += 1;
-            if verdict.abort {
-                return finish(
-                    &app,
-                    &state,
-                    &run,
-                    &mut snapshot,
-                    RunStatus::Failed,
-                    &format!(
-                        "模型连续 {unproven_done} 次声称任务完成，但始终没有通过验收断言，任务中止。请人工核对。"
-                    ),
-                );
-            }
+            require_verification = true;
             continue;
         }
 
@@ -818,9 +880,7 @@ pub async fn run_agent_task(
                 &state,
                 &run,
                 &mut snapshot,
-                &mut step_no,
-                &mut verified_count,
-                &mut assert_count,
+                &mut run_state,
                 &mut executed,
                 &mut acceptance_state,
                 &ctx,
@@ -865,7 +925,7 @@ pub async fn run_agent_task(
                 }
                 ActionOutcome::Ok { ok, .. } => {
                     if !ok {
-                        recovery_fails += 1;
+                        run_state.transition(super::agent_state::RunEvent::RecoveryFailed);
                     }
                     continue;
                 }
@@ -899,14 +959,13 @@ pub async fn run_agent_task(
             &state,
             &run,
             &mut snapshot,
-            &mut step_no,
-            &mut verified_count,
-            &mut assert_count,
+            &mut run_state,
             &mut executed,
             &mut acceptance_state,
             &ctx,
             &mut plan_approved,
             &approved_commands,
+            &approved_red,
             &acceptance_pairs,
             Action {
                 command: out.command.clone().unwrap_or_default(),
@@ -958,9 +1017,9 @@ pub async fn run_agent_task(
                 // `run_action`, guarded by `verify_is_goal_evidence` — the
                 // loop must not set `reactive_verified` on its own.
                 if !ok {
-                    recovery_fails += 1;
+                    run_state.transition(super::agent_state::RunEvent::RecoveryFailed);
                 }
-                if recovery_fails >= MAX_RECOVERY_FAILS {
+                if run_state.recovery_fails >= MAX_RECOVERY_FAILS {
                     return finish(
                         &app,
                         &state,
@@ -990,7 +1049,7 @@ pub async fn run_agent_task(
                 .join("、")
         );
     }
-    if assert_count == 0 {
+    if run_state.assert_count == 0 {
         return finish(
             &app,
             &state,
@@ -1000,7 +1059,7 @@ pub async fn run_agent_task(
             "计划中没有可校验的验证步骤，无法确认目标是否达成，任务中止。请人工核对。",
         );
     }
-    if verified_count == 0 {
+    if run_state.verified_count == 0 {
         return finish(
             &app,
             &state,
@@ -1013,7 +1072,7 @@ pub async fn run_agent_task(
     if !agent_policy::is_acceptance_satisfied(&acceptance_ids, &acceptance_state) {
         let missing = acceptance_ids
             .iter()
-            .filter(|id| !acceptance_state.passed_step_ids.contains(id))
+            .filter(|id| !acceptance_state.passed_step_ids.contains_key(id))
             .count();
         return finish(
             &app,
@@ -1069,28 +1128,43 @@ async fn run_action(
     state: &AppState,
     run: &Arc<AgentRun>,
     snapshot: &mut RunSnapshot,
-    step_no: &mut u32,
-    verified_count: &mut u32,
-    assert_count: &mut u32,
+    run_state: &mut super::agent_state::RunState,
     executed: &mut Vec<AgentStepIn>,
     acceptance_state: &mut AcceptanceState,
     ctx: &RunContext,
     plan_approved: &mut bool,
     approved_commands: &HashSet<String>,
+    approved_red: &HashSet<String>,
     acceptance_pairs: &[(u32, String)],
     action: Action,
 ) -> ActionOutcome {
-    *step_no += 1;
-    if *step_no > MAX_STEPS {
+    run_state.transition(super::agent_state::RunEvent::StepStarted);
+    if run_state.step_no > MAX_STEPS {
         return ActionOutcome::Ok {
             ok: false,
             verified: None,
         };
     }
-    let this_step = *step_no;
+    let this_step = run_state.step_no;
 
     // --- Policy: does this command need an individual confirmation? -----
-    let assessment = state.risk.assess(&action.command, &action.risk_hint);
+    // The user's own approval is the ONLY thing that can release a Red
+    // classification: a plan step they read in the approval dialog, or a
+    // one-off command they explicitly accepted. `Unlock` releases only the
+    // wrapper rule and never what a wrapper hides.
+    let identity = crate::safety::risk::approval_key(&action.command);
+    let unlock = if approved_red.contains(&identity) {
+        if *plan_approved {
+            crate::safety::risk::Unlock::PlanApproved
+        } else {
+            crate::safety::risk::Unlock::StepApproved
+        }
+    } else {
+        crate::safety::risk::Unlock::None
+    };
+    let assessment = state
+        .risk
+        .assess_with(&action.command, &action.risk_hint, unlock);
     let level = match assessment.level {
         EngineRiskLevel::Green => RiskLevel::Green,
         EngineRiskLevel::Yellow => RiskLevel::Yellow,
@@ -1142,6 +1216,7 @@ async fn run_action(
             action.command, assessment.rule
         ));
         acceptance_state.last_fail_at = this_step as i64;
+        sync_state(run, run_state);
         publish(app, run, snapshot);
         return ActionOutcome::Ok {
             ok: false,
@@ -1149,12 +1224,16 @@ async fn run_action(
         };
     }
 
-    let in_approved_plan = approved_commands.contains(&action.command);
+    // uto_green must ALSO be reachable: without it that whole config path is
+    // dead code. A GREEN command is released only by this setting; a YELLOW or
+    // Red one is never auto-run.
+    let in_approved_plan = approved_commands.contains(&identity);
     if !agent_policy::may_run_unattended(level, ctx.auto_green, in_approved_plan, *plan_approved) {
         let request = ApprovalRequest {
             command: action.command.clone(),
             description: action.description.clone(),
             level: level.as_str().to_string(),
+            step_id: None,
             full_text: if action.kind == StepKind::Pty {
                 Some(action.command.clone())
             } else {
@@ -1162,12 +1241,42 @@ async fn run_action(
             },
             host: ctx.host.clone(),
         };
-        let ok = match request_approval(app, run, snapshot, request).await {
+        let decision = match request_approval(app, run, snapshot, request).await {
             Some(v) => v,
             None => return ActionOutcome::Stopped,
         };
-        if !ok {
-            return ActionOutcome::Stopped;
+        match decision {
+            ApprovalDecision::Approve => {
+                // The user just approved THIS exact text. Remember it so a
+                // retry of the same command does not bounce off the Red
+                // gate that its own approval exists to release.
+                if matches!(level, RiskLevel::Red) {
+                    approved_red.insert(identity.clone());
+                }
+            }
+            ApprovalDecision::RejectStep | ApprovalDecision::Edit(_) => {
+                // Record the refusal as information for the reactive planner.
+                // `Edit` does not run the typed command directly: the edited
+                // text is feedback and the model must re-plan it through the
+                // same policy gate. No edited command bypasses assessment.
+                let feedback = match &decision {
+                    ApprovalDecision::Edit(cmd) => format!(
+                        "【已拒绝】用户要求改为：{}（该命令未经风险评估，不会直接执行，请重新规划）",
+                        cmd
+                    ),
+                    _ => "【已拒绝】用户拒绝了这条命令，请换一种方式达成目标。".to_string(),
+                };
+                record_refusal(snapshot, executed, &feedback);
+                snapshot.memory.failed_attempts.push(feedback);
+                run_state.transition(super::agent_state::RunEvent::StepRefused);
+                sync_state(run, run_state);
+                publish(app, run, snapshot);
+                return ActionOutcome::Ok {
+                    ok: false,
+                    verified: None,
+                };
+            }
+            ApprovalDecision::RejectRun => return ActionOutcome::Stopped,
         }
     }
     if run.is_cancelled() {
@@ -1230,7 +1339,8 @@ async fn run_action(
             ));
             // Deliberately NOT touching last_pass_at / passed_step_ids: a
             // skipped step proves nothing new about the goal.
-            publish(app, run, snapshot);
+            sync_state(run, run_state);
+        publish(app, run, snapshot);
             return ActionOutcome::Ok {
                 ok: true,
                 verified: None,
@@ -1253,7 +1363,7 @@ async fn run_action(
             state,
             ctx.session_id,
             &action.command,
-            Some("approved"),
+            Some("plan-approved"),
         )
         .await
         {
@@ -1275,7 +1385,8 @@ async fn run_action(
                     .failed_attempts
                     .push(format!("{} → {e}", action.command));
                 acceptance_state.last_fail_at = this_step as i64;
-                publish(app, run, snapshot);
+                sync_state(run, run_state);
+        publish(app, run, snapshot);
                 return ActionOutcome::Ok {
                     ok: false,
                     verified: None,
@@ -1288,7 +1399,7 @@ async fn run_action(
             ctx.session_id,
             &action.command,
             Some(ctx.exec_timeout),
-            Some("approved"),
+            Some("plan-approved"),
         )
         .await
         {
@@ -1314,6 +1425,12 @@ async fn run_action(
                     output
                         .push_str("\n（shell 已退出：执行通道已重置，cd/export 等状态可能已丢失）");
                 }
+                if resp.truncated {
+                    // The command FINISHED; only its output is incomplete.
+                    // Say so explicitly — otherwise the model reads a headless
+                    // tail as the whole result.
+                    output.push_str("\n（输出超过 256KB，已保留结尾部分并丢弃开头；如需完整内容请用更精确的命令过滤）");
+                }
                 if resp.maybe_executed {
                     output.push_str("\n（重要：通道在返回结果前断开，该命令可能已在远端执行。请先用只读命令核实状态，不要直接重试。）");
                 }
@@ -1329,7 +1446,8 @@ async fn run_action(
                     .failed_attempts
                     .push(format!("{} → {e}", action.command));
                 acceptance_state.last_fail_at = this_step as i64;
-                publish(app, run, snapshot);
+                sync_state(run, run_state);
+        publish(app, run, snapshot);
                 return ActionOutcome::Ok {
                     ok: false,
                     verified: None,
@@ -1359,6 +1477,7 @@ async fn run_action(
             verify_failures: None,
             exit_code: exit_code.or(None),
         });
+        sync_state(run, run_state);
         publish(app, run, snapshot);
         return ActionOutcome::Fatal;
     }
@@ -1380,6 +1499,7 @@ async fn run_action(
             verify_failures: None,
             exit_code: exit_code.or(None),
         });
+        sync_state(run, run_state);
         publish(app, run, snapshot);
         return ActionOutcome::FatalTimeout;
     }
@@ -1389,13 +1509,13 @@ async fn run_action(
     let mut verify_failures: Vec<String> = Vec::new();
     let has_expect = agent_policy::is_assertive(action.expect.as_ref());
     if has_expect {
-        *assert_count += 1;
+        run_state.transition(super::agent_state::RunEvent::AssertEvaluated);
         let spec = action.expect.clone().unwrap_or_default();
         let outcome = verify_expectation(&spec, exit_code, &raw_output);
         verified = Some(outcome.passed);
         verify_failures = outcome.failures;
         if outcome.passed {
-            *verified_count += 1;
+            run_state.transition(super::agent_state::RunEvent::AssertPassed);
             // Freshness must not be revived by an UNRELATED passing Verify
             // step: any `echo ok` + `contains:["ok"]` used to reset
             // last_pass_at and resurrect stale acceptance evidence. Exec
@@ -1528,14 +1648,18 @@ async fn run_action(
             // other required step (and never resetting after a later failure).
             if let Some((id, _)) = acceptance_pairs
                 .iter()
-                .find(|(_, c)| c.trim() == action.command.trim())
+                .find(|(_, c)| agent_policy::same_command(c, &action.command))
             {
-                acceptance_state.reactive_passed_ids.insert(*id);
-                // Freshness is refreshed ONLY by real goal evidence.
-                acceptance_state.last_pass_at = this_step as i64;
+                // credit() also refreshes last_pass_at: freshness moves
+                // only on real goal evidence.
+                acceptance_state.credit(*id, this_step as i64);
             }
         }
     }
+    // The acceptance bookkeeping lives in the controller until here; copy it
+    // into the authoritative state so a checkpoint can restore the verdict.
+    run_state.acceptance = acceptance_state.clone();
+    sync_state(run, run_state);
     publish(app, run, snapshot);
     ActionOutcome::Ok { ok, verified }
 }
@@ -1552,8 +1676,8 @@ async fn request_approval(
     run: &Arc<AgentRun>,
     snapshot: &mut RunSnapshot,
     request: ApprovalRequest,
-) -> Option<bool> {
-    let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+) -> Option<ApprovalDecision> {
+    let (tx, rx) = tokio::sync::oneshot::channel::<ApprovalDecision>();
     {
         let mut slot = run.approval_tx.lock().unwrap_or_else(|e| e.into_inner());
         *slot = Some(tx);
@@ -1607,18 +1731,29 @@ async fn request_approval(
     if run.is_cancelled() {
         return None;
     }
-    Some(answer.unwrap_or(false))
+    Some(answer.unwrap_or(ApprovalDecision::RejectRun))
 }
 
 // ---------------------------------------------------------------------------
 // Publishing
 // ---------------------------------------------------------------------------
 
-/// Push the current snapshot to the frontend.
+/// Push the current snapshot to the frontend and persist a checkpoint.
+///
+/// `run_state` is mirrored into the handle before this call by the loop, so
+/// the checkpoint always describes the state that produced the snapshot.
 fn publish(app: &tauri::AppHandle, run: &Arc<AgentRun>, snapshot: &RunSnapshot) {
     {
         let mut slot = run.snapshot.lock().unwrap_or_else(|e| e.into_inner());
         *slot = snapshot.clone();
+    }
+    let state = run
+        .run_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Ok(mut log) = run.log.lock() {
+        log.record("snapshot", &state, snapshot, &snapshot.notice);
     }
     let _ = app.emit(
         EVENT_AGENT,
@@ -1628,6 +1763,32 @@ fn publish(app: &tauri::AppHandle, run: &Arc<AgentRun>, snapshot: &RunSnapshot) 
             snapshot: snapshot.clone(),
         },
     );
+}
+
+/// Number of acceptance criteria in a plan (for the event log).
+fn acceptance_count(plan: &AgentPlan) -> usize {
+    plan.steps.iter().filter(|s| s.required).count()
+}
+
+/// Append one semantic event. Distinct from `publish`, which records a
+/// generic snapshot checkpoint on every UI update.
+fn record_event(
+    run: &Arc<AgentRun>,
+    state: &super::agent_state::RunState,
+    snapshot: &RunSnapshot,
+    kind: &str,
+    detail: &str,
+) {
+    if let Ok(mut log) = run.log.lock() {
+        log.record(kind, state, snapshot, detail);
+    }
+}
+
+/// Mirror the controller's authoritative state into the handle. Called
+/// before every `publish` so checkpoints never lag behind the UI.
+fn sync_state(run: &Arc<AgentRun>, state: &super::agent_state::RunState) {
+    let mut slot = run.run_state.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = state.clone();
 }
 
 /// Write the terminal state and the audit log, then publish.
@@ -1642,6 +1803,16 @@ fn finish(
     snapshot.status = status;
     snapshot.approval = None;
     snapshot.error = error.to_string();
+    {
+        let mut slot = run.run_state.lock().unwrap_or_else(|e| e.into_inner());
+        slot.phase = match status {
+            RunStatus::Done => super::agent_state::Phase::Done,
+            RunStatus::Failed => super::agent_state::Phase::Failed,
+            RunStatus::Stopped => super::agent_state::Phase::Stopped,
+            RunStatus::Running | RunStatus::Waiting => slot.phase,
+        };
+        record_event(run, &slot, snapshot, "finished", error);
+    }
     publish(app, run, snapshot);
 
     // The audit log is written HERE, by the backend — not by the UI. That is

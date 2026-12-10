@@ -157,9 +157,14 @@ async fn read_sse(
     let idle = Duration::from_secs(180); // 3 min between chunks
     let total = Duration::from_secs(600); // 10 min whole stream
     let started = std::time::Instant::now();
-    let mut buffer = String::new();
+    // BYTES, not String: a multi-byte UTF-8 character (any CJK text) can be
+    // split across two HTTP chunks, and decoding per chunk turned both halves
+    // into U+FFFD, corrupting the model's JSON and its Chinese output.
+    let mut buffer: Vec<u8> = Vec::new();
+    // Already-decoded text that is not terminated by a blank line yet.
+    let mut pending = String::new();
     let mut stream = Box::pin(stream);
-    let mut clean_eof = false; // 是否以对端干净关闭（Ok(None)）结束
+    let clean_eof;
     loop {
         match tokio::time::timeout(idle, stream.as_mut().next()).await {
             // Idle watchdog: connection alive but silent too long.
@@ -175,24 +180,21 @@ async fn read_sse(
                         "流式响应总时长超过 10 分钟上限，已中止".into(),
                     ));
                 }
-                // Normalize CRLF → LF: some vendors split SSE events with
-                // \r\n\r\n, which the "\n\n" separator match would never hit.
-                let text = String::from_utf8_lossy(&chunk)
+                buffer.extend_from_slice(&chunk);
+                // Decode ONLY complete lines: the bytes up to the last
+                // newline end on a character boundary by construction, so a
+                // split character waits in `buffer` for its other half.
+                let complete = last_newline_end(&buffer);
+                if complete == 0 {
+                    continue;
+                }
+                let raw: Vec<u8> = buffer.drain(..complete).collect();
+                let text = String::from_utf8_lossy(&raw)
                     .replace("\r\n", "\n")
                     .replace('\r', "\n");
-                buffer.push_str(&text);
-                // SSE events separated by blank lines.
-                while let Some(pos) = buffer.find("\n\n") {
-                    let event_text: String = buffer.drain(..pos + 2).collect();
-                    for line in event_text.lines() {
-                        if let Some(data) = line.strip_prefix("data:") {
-                            let data = data.trim();
-                            if !data.is_empty() && !on_event(data) {
-                                // 回调要求终止：真正停止读取，不再等待后续字节
-                                return Ok(false);
-                            }
-                        }
-                    }
+                let tail = dispatch_sse(&mut pending, &text, &mut on_event)?;
+                if tail.is_none() {
+                    return Ok(false);
                 }
             }
             Ok(Some(Err(e))) => {
@@ -209,19 +211,63 @@ async fn read_sse(
             }
         }
     }
-    // 尾部残留：循环结束时 buffer 可能还剩未以空行结尾的完整 data: 行
-    //（对端关闭前最后一条事件没补空行）。逐行处理，避免丢掉最后一个 delta。
-    if clean_eof {
-        for line in buffer.lines() {
-            if let Some(data) = line.strip_prefix("data:") {
-                let data = data.trim();
-                if !data.is_empty() && !on_event(data) {
-                    break; // 见到终止哨兵，停止处理尾部残留
-                }
-            }
+    // Trailing partial line(s): the peer closed before emitting a blank line.
+    // A truncated UTF-8 tail is decoded lossily — better than losing it.
+    if !buffer.is_empty() {
+        let text = String::from_utf8_lossy(&buffer)
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        let tail = dispatch_sse(&mut pending, &text, &mut on_event)?;
+        if tail.is_none() {
+            return Ok(false);
         }
     }
+    if !pending.trim().is_empty() {
+        let mut tail = String::new();
+        std::mem::swap(&mut pending, &mut tail);
+        let _ = dispatch_sse(&mut String::new(), &(tail + "\n\n"), &mut on_event)?;
+    }
     Ok(clean_eof)
+}
+
+/// Byte offset just past the LAST newline, or 0 when there is none.
+fn last_newline_end(buf: &[u8]) -> usize {
+    buf.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1)
+}
+
+/// Append `text` to `pending` and dispatch every COMPLETE event in it.
+///
+/// Per the SSE spec an event's payload is the concatenation of ALL its
+/// `data:` lines; a gateway that re-wraps a JSON body across lines used to
+/// produce one truncated, unparsable event per line and every token was
+/// dropped. What is left after the last blank line stays in `pending`.
+///
+/// Returns `Ok(None)` when the callback asked to stop.
+fn dispatch_sse(
+    pending: &mut String,
+    text: &str,
+    on_event: &mut impl FnMut(&str) -> bool,
+) -> Result<Option<()>, ProviderError> {
+    pending.push_str(text);
+    while let Some(pos) = pending.find("\n\n") {
+        let event_text: String = pending.drain(..pos + 2).collect();
+        let mut payload = String::new();
+        for line in event_text.lines() {
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            // One optional space after the colon is part of the framing.
+            let data = data.strip_prefix(' ').unwrap_or(data);
+            if !payload.is_empty() {
+                payload.push('\n');
+            }
+            payload.push_str(data);
+        }
+        if !payload.trim().is_empty() && !on_event(&payload) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(()))
 }
 
 // ---------------------------------------------------------------------------

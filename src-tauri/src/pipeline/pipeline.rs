@@ -53,6 +53,7 @@ pub struct PipelineEvent {
 }
 
 /// Screen state (PRD §2.4 stage 2): bounded line buffer with truncation flag.
+#[derive(Clone)]
 pub struct ScreenBuffer {
     pub lines: VecDeque<String>,
     pub truncated: bool,
@@ -93,6 +94,11 @@ struct ActiveBlock {
 }
 
 /// Aggregated state machine for one SSH session.
+///
+/// `Clone` lets a caller snapshot the request inputs (diagnosis, grounding)
+/// and drop the session's pipeline lock BEFORE an await that can last
+/// minutes — holding it there froze the whole screen model.
+#[derive(Clone)]
 pub struct Pipeline {
     normalizer: AnsiNormalizer,
     assembler: LineAssembler,

@@ -72,6 +72,15 @@ export interface ErrorBlockEvent {
   end_line: number;
 }
 
+/** How a session reaches the peer. */
+export type Transport = "ssh" | "telnet" | "raw";
+
+export const TRANSPORT_LABEL: Record<Transport, string> = {
+  ssh: "SSH",
+  telnet: "Telnet",
+  raw: "原始 TCP",
+};
+
 export interface ConnectionConfig {
   id: string;
   name: string;
@@ -79,6 +88,8 @@ export interface ConnectionConfig {
   port: number;
   username: string;
   auth_method: "password" | "publickey";
+  /** Older configs have no field; the backend loads them as SSH. */
+  transport?: Transport;
   key_path?: string | null;
   group?: string;
 }
@@ -269,4 +280,61 @@ export interface AgentStepHistory {
   exitCode?: number | null;
   /** Why the assertions failed — fed back so the model can fix the ASSERTION. */
   failures?: string[];
+}
+
+// ---- SSH key tools (generate / inspect / convert) ----
+
+export type KeyAlgorithm = "rsa" | "dsa" | "ecdsa" | "ed25519";
+export type KeyFormat = "openssh" | "pem" | "legacypem";
+
+export const KEY_FORMAT_LABEL: Record<KeyFormat, string> = {
+  openssh: "OpenSSH (openssh-key-v1)",
+  pem: "PEM / PKCS#8",
+  legacypem: "PEM 传统 (PKCS#1 / SEC1)",
+};
+
+export interface KeyGenRequest {
+  algorithm: KeyAlgorithm;
+  /** RSA 1024~8192, ECDSA 256/384/521; ignored by Ed25519 / DSA. */
+  bits?: number | null;
+  passphrase?: string | null;
+  name: string;
+  format: KeyFormat;
+  /** Also write an RFC 4716 (BEGIN SSH2 PUBLIC KEY) copy. */
+  rfc4716?: boolean;
+}
+
+export interface KeyGenResult {
+  privatePath: string;
+  publicPath: string;
+  /** `ssh-ed25519 AAAA… comment` */
+  publicLine: string;
+  /** `SHA256:…`, exactly as ssh-keygen prints it. */
+  fingerprint: string;
+  algorithm: string;
+  bits: number;
+  rfc4716Path?: string | null;
+  /** Warnings the user must see (weak length, deprecated algorithm). */
+  warning: string;
+}
+
+export interface KeyInfo {
+  path: string;
+  format: string;
+  encrypted: boolean;
+  convertible: boolean;
+}
+
+export interface KeyConvertRequest {
+  sourcePath: string;
+  name: string;
+  format: KeyFormat;
+}
+
+export interface KeyConvertResult {
+  privatePath: string;
+  publicPath: string;
+  publicLine: string;
+  fingerprint: string;
+  note: string;
 }

@@ -95,7 +95,10 @@ pub fn build_context(
         out_lines.push(line.clone());
     }
 
-    let text = out_lines.join("\n");
+    // HC-05 / HC-02: the terminal is fed to a third-party model, and it
+    // regularly contains what the user just typed (`export TOKEN=…`,\n    // `cat .env`). Strip the shapes that carry secrets BEFORE anything
+    // leaves the process.
+    let text = redact_secrets(&out_lines.join("\n"));
     let estimated_tokens = estimate_tokens(&text);
     BuiltContext {
         text,
@@ -103,6 +106,43 @@ pub fn build_context(
         fallback: false,
         estimated_tokens,
     }
+}
+
+/// Redact credential-shaped text in terminal output.
+///
+/// Terminals are full of secrets: env exports, dotenv dumps, `-p<password>`
+/// flags, URLs with credentials, PEM bodies. Whatever matches is replaced
+/// with `***` — the model still sees the STRUCTURE (which variable was set),
+/// which is usually what the diagnosis needs, but never the value.
+pub fn redact_secrets(text: &str) -> String {
+    use std::sync::OnceLock;
+    static RULES: OnceLock<Vec<(regex::Regex, &'static str)>> = OnceLock::new();
+    let rules = RULES.get_or_init(|| {
+        let mk = |p: &str, r: &'static str| {
+            (regex::Regex::new(p).expect("valid redaction regex"), r)
+        };
+        vec![
+            // PEM private keys: keep the header/footer, drop the body.
+            mk(
+                r"(?s)(-----BEGIN [A-Z ]*PRIVATE KEY-----).*?(-----END [A-Z ]*PRIVATE KEY-----)",
+                "$1 *** $2",
+            ),
+            // KEY=value / TOKEN=value / password: value (shell + dotenv syntax).
+            mk(
+                r"(?i)\b([A-Z0-9_]*(?:PASS(?:WORD|WD)?|SECRET|TOKEN|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL)[A-Z0-9_]*)(\s*[=:]\s*)(\S+)",
+                "$1$2***",
+            ),
+            // URL credentials: proto://user:pass@host
+            mk(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s:]+:[^/@\s]+@", "$1***:***@"),
+            // Interactive password prompts echo nothing useful.
+            mk(r"(?i)(\bpassword\s+for\s+\S+:)\s*\S+", "$1 ***"),
+        ]
+    });
+    let mut out = text.to_string();
+    for (re, rep) in rules {
+        out = re.replace_all(&out, *rep).into_owned();
+    }
+    out
 }
 
 pub fn format_system_context(info: &SystemInfo) -> String {

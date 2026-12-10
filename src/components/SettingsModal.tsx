@@ -1062,7 +1062,7 @@ function SshManager() {
         <section className="set-section">
           <h3 className="set-title">{editingId ? "编辑主机" : "添加主机"}</h3>
           <div className="ssh-form">
-            <HostFormFields form={form} setForm={setForm} keyBusy={keyBusy} onKeyFile={onKeyFile} />
+            <HostFormFields form={form} setForm={setForm} keyBusy={keyBusy} onKeyFile={onKeyFile} setErr={setErr} />
             {err && <div className="error-text">{err}</div>}
             <div className="modal-foot">
               <button onClick={() => { setShowAdd(false); setEditingId(null); }}>取消</button>
@@ -1083,6 +1083,9 @@ function McpSettings() {
   const [enabled, setEnabled] = useState(false);
   const [port, setPort] = useState(8615);
   const [token, setToken] = useState("");
+  // Write tool (upload_file) is OFF by default: exec_command on this channel
+  // is read-only, and an always-on upload made that guarantee meaningless.
+  const [allowFileWrite, setAllowFileWrite] = useState(false);
   const [busy, setBusy] = useState(false);
   const [okMsg, setOkMsg] = useState("");
   const [error, setError] = useState("");
@@ -1094,6 +1097,7 @@ function McpSettings() {
         setEnabled(c.enabled);
         setPort(c.port);
         setToken(c.token);
+        setAllowFileWrite(Boolean(c.allowFileWrite));
       })
       .catch((e) => setError(String(e)));
   }, []);
@@ -1102,7 +1106,7 @@ function McpSettings() {
     setBusy(true);
     setOkMsg("");
     try {
-      await ipc.setMcpConfig(enabled, port);
+      await ipc.setMcpConfig(enabled, port, allowFileWrite);
       setOkMsg(enabled ? "已保存。重启应用后服务在 127.0.0.1:" + port + " 生效" : "已保存，MCP 服务关闭");
       setTimeout(() => setOkMsg(""), 4000);
     } catch (e) {
@@ -1131,14 +1135,23 @@ function McpSettings() {
       <section className="set-section">
         <h3 className="set-title">MCP 服务（Model Context Protocol）</h3>
         <div className="dim-note" style={{ marginBottom: 10 }}>
-          开启后，本机运行的 IDE（Trae、Cursor、Claude Code 等）可通过 MCP 协议调用本应用的能力：列出主机、连接 SSH、执行命令、读取终端输出、AI 诊断。
-          服务仅监听 127.0.0.1，并要求 Bearer Token 认证。
+          开启后，本机运行的 IDE（Trae、Cursor、Claude Code 等）可通过 MCP 协议调用本应用的能力：列出主机、连接 SSH、执行只读命令、读取终端输出、AI 诊断。
+          服务仅监听 127.0.0.1，并要求 Bearer Token 认证。exec_command 只放行只读命令；写远端文件需单独开启下面的「文件写入」。
         </div>
         <div className="form-grid">
           <label>启用服务</label>
           <label className="check-chip">
             <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
             在本机开放 MCP 端点（重启应用后生效）
+          </label>
+          <label>文件写入</label>
+          <label className="check-chip">
+            <input
+              type="checkbox"
+              checked={allowFileWrite}
+              onChange={(e) => setAllowFileWrite(e.target.checked)}
+            />
+            允许 upload_file 工具（仅 /tmp 下路径，默认关闭）
           </label>
           <label>端口</label>
           <input

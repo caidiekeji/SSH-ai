@@ -435,6 +435,18 @@ function AgentCard() {
   const runId = useStore((s) => s.agentRunId);
   const dismissedRunId = useStore((s) => s.agentDismissedRunId);
   const [planOpen, setPlanOpen] = useState(false);
+  // Edit dialog for the approval card. WebView2 does NOT implement
+  // window.prompt (it returns null, so the click silently did nothing),
+  // so the replacement command is typed into a real in-app modal.
+  const [editDraft, setEditDraft] = useState<{ runId: number; value: string } | null>(null);
+  const submitEdit = () => {
+    if (!editDraft) return;
+    const edited = editDraft.value.trim();
+    const target = editDraft.runId;
+    setEditDraft(null);
+    if (!edited) return;
+    useStore.getState().resolveAgentDecision({ edit: edited }, target);
+  };
   // The card is hidden only when the user closed THIS run and nothing
   // requires attention. A pending approval or a finished result always
   // brings it back.
@@ -459,6 +471,7 @@ function AgentCard() {
     useStore.setState({ agentDismissedRunId: useStore.getState().agentRunId });
 
   return (
+    <>
     <div className="chat-msg">
       <div className={`agent-card st-${status}`}>
         <div className="agent-head">
@@ -591,7 +604,14 @@ function AgentCard() {
             {approval.description && <div className="agent-step-desc">{approval.description}</div>}
             <div className="agent-appr-actions">
               <button className="primary small" onClick={() => void useStore.getState().resolveAgent(true)}>批准执行</button>
-              <button className="small" onClick={() => void useStore.getState().resolveAgent(false)}>拒绝</button>
+              <button
+                className="small"
+                onClick={() => setEditDraft({ runId, value: approval.command })}
+              >
+                建议修改
+              </button>
+              <button className="small" onClick={() => void useStore.getState().resolveAgentDecision("rejectStep")}>拒绝本步</button>
+              <button className="small" onClick={() => void useStore.getState().resolveAgentDecision("rejectRun")}>拒绝并停止</button>
             </div>
           </div>
         )}
@@ -604,6 +624,40 @@ function AgentCard() {
         {error && status !== "running" && status !== "waiting" && <div className="agent-note err">{error}</div>}
       </div>
     </div>
+
+      {/* Approval edit dialog (replaces the unsupported window.prompt). */}
+      {editDraft && (
+        <div className="modal-backdrop" onClick={() => setEditDraft(null)}>
+          <div className="modal confirm-box warn" onClick={(e) => e.stopPropagation()}>
+            <h2 className="confirm-title">
+              <Icon name="alertTriangle" size={16} className="ico-yellow" />
+              建议修改命令
+            </h2>
+            <div className="sub">
+              修改内容只作为反馈交给模型重新规划，不会直接执行；新命令仍会经过风险校验。
+            </div>
+            <input
+              autoFocus
+              value={editDraft.value}
+              spellCheck={false}
+              onChange={(e) => setEditDraft({ ...editDraft, value: e.target.value })}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing && editDraft.value.trim()) {
+                  submitEdit();
+                }
+              }}
+              style={{ width: "100%", fontFamily: "var(--mono)", fontSize: 12 }}
+            />
+            <div className="modal-foot">
+              <button onClick={() => setEditDraft(null)}>取消</button>
+              <button className="primary" disabled={!editDraft.value.trim()} onClick={submitEdit}>
+                提交修改
+              </button>
+            </div>
+          </div>
+        </div>
+        )}
+    </>
   );
 }
 

@@ -153,6 +153,10 @@ pub struct Session {
     /// cleared whenever the channel is poisoned (timeout / shell death) or
     /// the user cancels the in-flight command.
     pub agent_shell: Arc<Mutex<Option<crate::agent_shell::ShellHandle>>>,
+    /// How this session reaches the peer. SSH-only commands (SFTP, the
+    /// agent shell, exec probes) must refuse the other transports by
+    /// name — the user needs to know WHY the button cannot work.
+    pub transport: super::transport::Transport,
 }
 
 /// Connect and spawn the PTY bridge task. Returns the session record.
@@ -219,6 +223,7 @@ pub async fn connect(
         handle: Arc::new(Mutex::new(Some(handle))),
         pipeline: pipeline.clone(),
         agent_shell: Arc::new(Mutex::new(None)),
+        transport: super::transport::Transport::Ssh,
     };
 
     // PTY bridge task: types fully inferred from channel_open_session.
@@ -325,8 +330,37 @@ async fn forward_output(
     }
 }
 
+impl Session {
+    /// Does this session speak SSH? SFTP and the agent shell do not exist
+    /// on a Telnet/raw byte pipe, so they refuse with a message naming the
+    /// transport instead of hanging on an empty handle slot.
+    pub fn require_ssh(&self, what: &str) -> Result<(), String> {
+        if self.transport == super::transport::Transport::Ssh {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} 仅支持 SSH 会话；当前会话类型为 {}。",
+                what,
+                self.transport.as_str()
+            ))
+        }
+    }
+}
+
 /// Disconnect a session and clean up.
+///
+/// The agent's persistent shell is torn down FIRST: dropping the SSH
+/// connection with a live agent channel would leave its driver task (and
+/// any remote command it started) subscribed to a dead connection.
 pub async fn disconnect(session: &Session) {
+    {
+        let mut slot = session.agent_shell.lock().await;
+        if let Some(handle) = slot.take() {
+            // Cancelling makes the driver close its channel and stop.
+            // wait keeps shutdown from hanging on a wedged peer.
+            let _ = handle.cancel.send(true);
+        }
+    }
     if let Some(h) = session.handle.lock().await.take() {
         let _ = h.disconnect(Disconnect::ByApplication, "", "en").await;
     }

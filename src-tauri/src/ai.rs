@@ -83,6 +83,37 @@ pub struct DiagnosisRequest<'a> {
     pub custom_prompt: Option<String>,
 }
 
+/// An owned copy of a [`DiagnosisRequest`].
+///
+/// The caller builds the MESSAGES under the pipeline lock and drops the lock
+/// before the (minutes-long) streaming call.
+#[allow(dead_code)]
+pub struct OwnedDiagnosisRequest {
+    pipeline: Pipeline,
+    blocks: Vec<ErrorBlock>,
+    user_question: String,
+    custom_prompt: Option<String>,
+}
+
+impl DiagnosisRequest<'_> {
+    /// Copy the request inputs into an owned value.
+    #[allow(dead_code)]
+    pub fn into_owned(self) -> OwnedDiagnosisRequest {
+        OwnedDiagnosisRequest {
+            pipeline: self.pipeline.clone(),
+            blocks: self.blocks.to_vec(),
+            user_question: self.user_question.to_string(),
+            custom_prompt: self.custom_prompt,
+        }
+    }
+
+    /// Build the LLM messages while the pipeline lock is still held, so the
+    /// caller can release it BEFORE the network call.
+    pub fn into_owned_messages(self) -> Vec<ChatMessage> {
+        build_messages(&self)
+    }
+}
+
 const CUSTOM_PROMPT_MAX_CHARS: usize = 2000;
 
 /// Compose the final system message: optional custom directive + built-in
@@ -246,16 +277,32 @@ fn strip_code_fence(s: &str) -> String {
 
 /// Stream a diagnosis through the provider. Emits nothing itself; the caller
 /// (commands.rs) forwards chunks to the UI via events. Returns pure data.
+#[allow(dead_code)]
 pub async fn run_diagnosis(
     provider: &dyn LLMProvider,
     req: &DiagnosisRequest<'_>,
     on_chunk: &mut (dyn for<'a> FnMut(&'a str) + Send),
 ) -> Result<DiagnosisResult, crate::provider::error::ProviderError> {
     let messages = build_messages(req);
+    run_diagnosis_with_messages(provider, messages, on_chunk).await
+}
+
+/// [`run_diagnosis`] over PRE-BUILT messages.
+///
+/// `commands.rs` builds them while holding the session's pipeline lock, then
+/// calls this AFTER releasing it: a diagnosis can stream for minutes and the
+/// lock must not be held across it (that froze the terminal screen model for
+/// the whole request).
+pub async fn run_diagnosis_with_messages(
+    provider: &dyn LLMProvider,
+    messages: Vec<ChatMessage>,
+    on_chunk: &mut (dyn for<'a> FnMut(&'a str) + Send),
+) -> Result<DiagnosisResult, crate::provider::error::ProviderError> {
     let outcome = provider
         .chat_stream(messages, ChatOptions::default(), on_chunk)
         .await?;
-    Ok(parse_response(&outcome.text, !outcome.complete)) // PRD §3.3: surface truncation
+    // PRD §3.3: surface truncation.
+    Ok(parse_response(&outcome.text, !outcome.complete))
 }
 
 // ---------------------------------------------------------------------------
@@ -474,9 +521,11 @@ pub fn parse_agent_response_obj(raw: &str) -> Result<AgentStepOut, String> {
     } else {
         t
     };
-    // Some models add prose around the JSON: take the outermost braces.
-    let json = match (t.find('{'), t.rfind('}')) {
-        (Some(a), Some(b)) if b > a => &t[a..=b],
+    // Some models add prose around the JSON: take the outermost BALANCED
+    // braces. A plain find/rfind slice also swallowed braces that appeared
+    // only in the surrounding text and then failed to parse.
+    let json = match crate::agent_plan::extract_json_span(t) {
+        Some(j) if j.starts_with('{') => j,
         _ => {
             return Err(format!(
                 "{AGENT_REPLY_MALFORMED} 模型未返回可解析的 JSON（长度 {}）",
@@ -484,42 +533,52 @@ pub fn parse_agent_response_obj(raw: &str) -> Result<AgentStepOut, String> {
             ))
         }
     };
-    serde_json::from_str::<AgentStepOut>(json)
-        .map(|mut out| {
-            // PRD §4.1 (defense in depth): agent commands must be single-line.
-            if let Some(c) = out.command.as_mut() {
-                *c = c.replace(['\r', '\n'], " ").trim().to_string();
+    let step = serde_json::from_str::<AgentStepOut>(json);
+    // PRD §4.1 (defense in depth): agent commands must be single-line, but
+    // flattening one is NOT safe when the newlines carry meaning (a quoted
+    // string spanning lines, an unquoted `#`, a heredoc): the command would be
+    // silently rewritten into something else. Such a reply is malformed - the
+    // model must emit a single-line command.
+    if let Ok(out) = step.as_ref() {
+        if let Some(c) = out.command.as_deref() {
+            if let Some(why) = crate::agent_shell::flatten_breaks_semantics(c) {
+                return Err(format!("{AGENT_REPLY_MALFORMED} {why}"));
             }
-            // pty keys keep '\n' (it IS the Enter key) but never stray CRs.
-            if let Some(k) = out.keys.as_mut() {
-                *k = k.replace('\r', "");
-            }
-            // Normalize the expectation. An OBJECT is a machine-checkable
-            // assertion; a bare STRING is a natural-language description.
-            // Mixing the two is what made every reactive verify step fail
-            // forever: a description ("至少5行软件包信息") can never be found
-            // in the output by substring match, so the assertion was
-            // unsatisfiable by construction.
-            if let Some(v) = out.expect.clone() {
-                match &v {
-                    serde_json::Value::String(s) => {
-                        let t = s.trim().to_string();
-                        if !t.is_empty() {
-                            out.expect_text = Some(t);
-                        }
+        }
+    }
+    step.map(|mut out| {
+        if let Some(c) = out.command.as_mut() {
+            *c = c.replace(['\r', '\n'], " ").trim().to_string();
+        }
+        // pty keys keep '\n' (it IS the Enter key) but never stray CRs.
+        if let Some(k) = out.keys.as_mut() {
+            *k = k.replace('\r', "");
+        }
+        // Normalize the expectation. An OBJECT is a machine-checkable
+        // assertion; a bare STRING is a natural-language description. Mixing
+        // the two made every reactive verify step unsatisfiable.
+        if let Some(v) = out.expect.clone() {
+            match &v {
+                serde_json::Value::String(s) => {
+                    let t = s.trim().to_string();
+                    if !t.is_empty() {
+                        out.expect_text = Some(t);
                     }
-                    serde_json::Value::Object(_) => {
-                        let spec = crate::agent_plan::parse_expect_strict(Some(&v));
-                        if spec.is_assertive() {
-                            out.expect_spec = Some(spec);
-                        }
-                    }
-                    _ => {}
                 }
+                serde_json::Value::Object(_) => {
+                    // One parser for BOTH entry points: the plan path and this
+                    // one used to accept different `expect` shapes.
+                    let spec = crate::agent_plan::parse_expect_strict(Some(&v));
+                    if spec.is_assertive() {
+                        out.expect_spec = Some(spec);
+                    }
+                }
+                _ => {}
             }
-            out
-        })
-        .map_err(|e| format!("{AGENT_REPLY_MALFORMED} 模型返回的 JSON 字段不合法: {e}"))
+        }
+        out
+    })
+    .map_err(|e| format!("{AGENT_REPLY_MALFORMED} 模型返回的 JSON 字段不合法: {e}"))
 }
 
 /// Stable marker for a malformed model reply — greppable by the retry layer

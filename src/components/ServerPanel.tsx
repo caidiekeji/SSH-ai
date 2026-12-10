@@ -8,6 +8,7 @@ import { ipc } from "../ipc";
 import type { ConnectionConfig, FileEntry } from "../types";
 import { Icon } from "./Icon";
 import { HostFormFields, connFromForm, emptyHostForm, useKeyUpload, type HostFormValues } from "./HostForm";
+import { TRANSPORT_LABEL } from "../types";
 
 const KiB = 1024;
 const MiB = 1024 * KiB;
@@ -156,7 +157,9 @@ export function ServerPanel() {
     setPendingHosts((p) => ({ ...p, [conn.id]: true }));
     setHostErrs((e) => ({ ...e, [conn.id]: "" }));
     try {
-      const has = await ipc.hasSavedPassword(conn.id).catch(() => false);
+      // Telnet / raw TCP have no keychain secret: nothing to remember.
+      const isSsh = (conn.transport ?? "ssh") === "ssh";
+      const has = isSsh ? await ipc.hasSavedPassword(conn.id).catch(() => false) : false;
       const res = await ipc.sshConnect({
         host: conn.host,
         port: conn.port,
@@ -167,6 +170,7 @@ export function ServerPanel() {
             : { kind: "publickey", key_path: conn.key_path || "", passphrase: null },
         use_saved_password: has,
         connection_id: conn.id,
+        transport: conn.transport ?? "ssh",
       });
       st.openTab(
         res.sessionId,
@@ -225,6 +229,7 @@ export function ServerPanel() {
         host: form.host,
         port: Number(form.port),
         username: form.username,
+        transport: form.transport,
         auth:
           form.authMethod === "password"
             ? { kind: "password", password: form.password }
@@ -380,27 +385,38 @@ export function ServerPanel() {
   };
 
   // ---- SFTP upload (webview bytes → base64 → remote write) ----
-  const uploadFiles = async (list: FileList | null) => {
-    if (!list || !sessionId) return;
-    for (const f of Array.from(list)) {
+  // The upload OVERWRITES a remote file, so it goes through the same
+  // confirm dialog as every other write: the click on 「确认」 is the ack the
+  // Rust side requires (`user_ack = "approved"`).
+  const uploadFiles = (list: FileList | null) => {
+    if (!list || !list.length || !sessionId) return;
+    const picked = Array.from(list).filter((f) => {
       if (f.size > 60 * 1024 * 1024) {
         setFmMsg(`跳过 ${f.name}：超过 60MB 上限`);
-        continue;
+        return false;
       }
-      try {
-        const buf = new Uint8Array(await f.arrayBuffer());
-        let bin = "";
-        const CH = 0x8000; // avoid call-stack overflow on spread
-        for (let i = 0; i < buf.length; i += CH) {
-          bin += String.fromCharCode(...buf.subarray(i, i + CH));
+      return true;
+    });
+    if (!picked.length) return;
+    const names = picked.map((f) => f.name).join("、");
+    setOp({
+      title: "上传文件",
+      danger: false,
+      detail: `写入 ${files.path.replace(/\/+$/, "")}/ （${names}）· 同名文件将被覆盖`,
+      run: async () => {
+        for (const f of picked) {
+          const buf = new Uint8Array(await f.arrayBuffer());
+          let bin = "";
+          const CH = 0x8000; // avoid call-stack overflow on spread
+          for (let i = 0; i < buf.length; i += CH) {
+            bin += String.fromCharCode(...buf.subarray(i, i + CH));
+          }
+          const remote = `${files.path.replace(/\/+$/, "")}/${f.name}`;
+          setFmMsg(await ipc.sftpUploadData(sessionId, remote, btoa(bin), "approved"));
         }
-        const remote = `${files.path.replace(/\/+$/, "")}/${f.name}`;
-        setFmMsg(await ipc.sftpUploadData(sessionId, remote, btoa(bin)));
-      } catch (err) {
-        setFmMsg(`上传 ${f.name} 失败：${String(err)}`);
-      }
-    }
-    listDir(files.path);
+        await listDir(files.path);
+      },
+    });
   };
 
   const doDownload = async (e: FileEntry) => {
@@ -446,7 +462,9 @@ export function ServerPanel() {
               <div className="host-meta">
                 <div className="host-name">{c.name}</div>
                 <div className="host-addr">
-                  {c.username}@{c.host}
+                  {(c.transport ?? "ssh") === "ssh"
+                    ? `${c.username}@${c.host}`
+                    : `${TRANSPORT_LABEL[c.transport ?? "ssh"]} · ${c.host}:${c.port}`}
                 </div>
               </div>
               {tabOf && !pending && (
@@ -675,11 +693,11 @@ export function ServerPanel() {
           <div className="modal modal-sm">
             <h2>连接主机</h2>
             <div className="sub">首次连接将展示主机指纹，需要你确认信任（TOFU）。</div>
-            <HostFormFields form={form} setForm={setForm} keyBusy={keyBusy} onKeyFile={onKeyFile} />
+            <HostFormFields form={form} setForm={setForm} keyBusy={keyBusy} onKeyFile={onKeyFile} setErr={setErr} />
             {err && <div className="error-text">{err}</div>}
             <div className="modal-foot">
               <button onClick={() => setShowAdd(false)}>取消</button>
-              <button className="primary" disabled={!form.host || !form.username} onClick={quickConnect}>
+              <button className="primary" disabled={!form.host || (form.transport === "ssh" && !form.username)} onClick={quickConnect}>
                 连接
               </button>
             </div>
@@ -743,11 +761,15 @@ export function ServerPanel() {
                 disabled={opBusy}
                 onClick={async () => {
                   setOpBusy(true);
+                  setFmMsg("");
                   try {
                     await op.run();
                     setOp(null);
                   } catch (e) {
-                    alert(`操作失败：${String(e)}`);
+                    // Inline message, not alert(): file-browser errors carry
+                    // the Rust gate's reason and must stay on screen.
+                    setFmMsg(`操作失败：${String(e)}`);
+                    setOp(null);
                   } finally {
                     setOpBusy(false);
                   }

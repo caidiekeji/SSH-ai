@@ -70,6 +70,9 @@ pub struct ShellResp {
     pub maybe_executed: bool,
     /// The shell's cwd AFTER the command (live, not the connect-time probe).
     pub cwd: Option<String>,
+    /// The output exceeded `MAX_OUT` and was trimmed from the head. Distinct
+    /// from `timed_out`: the command FINISHED, its output is just incomplete.
+    pub truncated: bool,
 }
 
 pub enum ShellReq {
@@ -88,6 +91,68 @@ pub struct ShellHandle {
     pub cancel: watch::Sender<bool>,
 }
 
+/// Would flattening this multi-line text to ONE line silently change what the
+/// shell executes?
+///
+/// The protocol delivers the command as a single line, so every `\n` must
+/// become a space. That is safe for a plain command list (`a; b`), but NOT
+/// when the newline is semantically load-bearing:
+///
+/// * inside a quoted string — `echo "unset" > /tmp/x` becomes
+///   `echo "unset"     > /tmp/x`: a printer turns into a real file write;
+/// * after an unquoted `#` — the whole line becomes a comment and the `eval`
+///   succeeds with NO output (`exit 0`), which reads as success to the model;
+/// * a heredoc (`<<EOF … EOF`), where the body must stay on its own lines;
+/// * `then` / `do` with nothing after them, which need a following line.
+///
+/// These are refused instead of silently flattened: a mutated command that
+/// still "succeeds" is the most dangerous failure mode this channel has.
+pub fn flatten_breaks_semantics(command: &str) -> Option<&'static str> {
+    let lines: Vec<&str> = command.split('\n').collect();
+    if lines.len() <= 1 {
+        return None;
+    }
+    for line in &lines {
+        let mut quote: Option<char> = None;
+        let mut escaped = false;
+        for ch in line.chars() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' if quote != Some('\'') => escaped = true,
+                '\'' | '"' => {
+                    if quote.is_none() {
+                        quote = Some(ch);
+                    } else if quote == Some(ch) {
+                        quote = None;
+                    }
+                }
+                // Inside double quotes `#` is a literal, not a comment.
+                '#' if quote.is_none() => {
+                    // An unquoted `#` starts a comment: the REST of the line
+                    // (and, after flattening, every following command) would
+                    // be swallowed.
+                    return Some("命令中出现未加引号的 # 注释，压平为单行会吞掉后续命令");
+                }
+                _ => {}
+            }
+        }
+        if quote.is_some() {
+            return Some("命令中的引号跨了换行，压平为单行会改写命令含义");
+        }
+    }
+    if command.contains("<<") || command.contains("<<-") {
+        return Some("命令使用了 heredoc（<< EOF），压平为单行会破坏内容");
+    }
+    let trimmed = command.trim_end();
+    if trimmed.ends_with("then") || trimmed.ends_with("do") {
+        return Some("命令以 then/do 结尾，压平为单行会破坏复合语句");
+    }
+    None
+}
+
 /// Wrap a raw command into the sentinel protocol (pure, unit-tested).
 ///
 /// The command is placed verbatim inside SINGLE quotes (a literal `'` is
@@ -99,6 +164,12 @@ pub struct ShellHandle {
 /// The whole wrapper is ONE line: an interactive shell must not have to
 /// buffer a multi-line construct, which is where the command body used to
 /// get lost (the command then ran as an empty string and produced no output).
+///
+/// A multi-line command used to be silently flattened by replacing every
+/// newline with a space. That can turn a printer into a file write, or a
+/// comment into a no-op that "succeeds" — see [`flatten_breaks_semantics`].
+/// Callers therefore MUST check that first; only newlines that are plain
+/// command separators reach the flattening below.
 ///
 /// Returns `(payload, nonce)`: `nonce` is a fresh random token baked into the
 /// reply frame, which the caller must pass to `find_sentinel` so forged frames
@@ -311,6 +382,7 @@ where
                     written: false,
                     maybe_executed: false,
                     cwd: None,
+                    truncated: false,
                 });
                 continue;
             };
@@ -321,6 +393,7 @@ where
             let mut shell_gone = false;
             let mut written = false;
             let mut cancelled = false;
+            let mut truncated = false;
 
             // `data<R: AsyncRead + Unpin>` takes bytes, not an owned buffer.
             let (payload, nonce) = wrap_command(&command);
@@ -356,22 +429,24 @@ where
                             Ok(Some(russh::ChannelMsg::Data { data }))
                             | Ok(Some(russh::ChannelMsg::ExtendedData { data, .. })) => {
                                 out.extend_from_slice(&data);
-                                if out.len() > MAX_OUT {
-                                    let tail = out.split_off(out.len() - MAX_OUT);
-                                    out = tail;
-                                }
                                 if let Some((code, cwd, frame_start)) =
                                     find_sentinel(&out, &nonce)
                                 {
-                                    // Strip the protocol frame: everything
-                                    // from the frame's first byte onwards is
-                                    // metadata, not command output. Leaving it
-                                    // in the payload corrupts the assertions.
                                     out.truncate(frame_start);
                                     exit_code = Some(code);
                                     if let Some(c) = cwd {
                                         last_cwd = Some(c);
                                     }
+                                    continue;
+                                }
+                                // No COMPLETE frame yet: only now may the
+                                // buffer be trimmed, and a trim means the
+                                // frame can never arrive in this buffer.
+                                if out.len() > MAX_OUT {
+                                    let tail = out.split_off(out.len() - MAX_OUT);
+                                    out = tail;
+                                    truncated = true;
+                                    exit_code = Some(-1);
                                 }
                             }
                             Ok(Some(russh::ChannelMsg::Eof))
@@ -386,6 +461,43 @@ where
                     }
                 }
             }
+            // A trim below drops the reply frame, so give the peer one short
+            // grace window to deliver it before giving up: a command that
+            // printed a huge amount and then exited must NOT be reported as
+            // timed out.
+            const TRUNCATION_GRACE_MS: u64 = 300;
+            while truncated
+                && !shell_gone
+                && exit_code == Some(-1)
+                && deadline.saturating_duration_since(tokio::time::Instant::now())
+                    > std::time::Duration::from_millis(TRUNCATION_GRACE_MS)
+            {
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(TRUNCATION_GRACE_MS),
+                    c.wait(),
+                )
+                .await
+                {
+                    Ok(Some(russh::ChannelMsg::Data { data })) => {
+                        out.extend_from_slice(&data);
+                        if let Some((code, cwd, frame_start)) = find_sentinel(&out, &nonce) {
+                            out.truncate(frame_start);
+                            exit_code = Some(code);
+                            if let Some(c) = cwd {
+                                last_cwd = Some(c);
+                            }
+                        }
+                    }
+                    Ok(Some(russh::ChannelMsg::Eof))
+                    | Ok(Some(russh::ChannelMsg::Close))
+                    | Ok(None) => {
+                        shell_gone = true;
+                        break;
+                    }
+                    Ok(Some(_)) => {}
+                    Err(_) => break,
+                }
+            }
 
             // Drop leading/trailing blank lines (printf adds one before the
             // frame) and any leftover handshake marker — protocol noise must
@@ -398,6 +510,9 @@ where
             let output = String::from_utf8_lossy(&out)
                 .trim_matches('\n')
                 .to_string();
+            if truncated {
+                log::debug!("agent output truncated at {MAX_OUT} bytes (cmd len {})", command.len());
+            }
             // The command may have run even though we never saw its exit code:
             // the caller must not replay it.
             //
@@ -418,6 +533,7 @@ where
                 written,
                 maybe_executed,
                 cwd: last_cwd.clone(),
+                truncated,
             });
 
             if cancelled {
@@ -429,9 +545,22 @@ where
                 // Dropping the local handle alone leaves the remote foreground
                 // process running (tail -f, read, an installer...). Close the
                 // SSH channel explicitly so the host tears it down.
+                //
+                // The close is BOUNDED: russh waits for the peer's
+                // CHANNEL_CLOSE, and a wedged remote (kill -9 of sshd, half-open
+                // TCP, a shell stuck in uninterruptible IO) never sends one.
+                // The old unbounded `await` froze this driver task, filled the
+                // request queue, and made every later step hang until the
+                // whole task timed out.
                 if let Some(stale) = ch.as_ref() {
-                    let _ = stale.close().await;
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        stale.close(),
+                    )
+                    .await;
                 }
+                // Dropping the handle aborts any in-flight future; the SSH
+                // connection itself stays open for the user's PTY channel.
                 ch = None;
                 last_cwd = None;
             }
@@ -451,11 +580,15 @@ async fn run_init<S>(c: &mut russh::Channel<S>)
 where
     S: Send + Sync + 'static + From<(russh::ChannelId, russh::ChannelMsg)>,
 {
-    // `stty -echo` is best effort: when the server allocates a PTY for the
-    // shell request, the terminal driver echoes everything we write — our own
-    // protocol line would then land in the command payload and pollute every
-    // assertion. Harmless without a tty (stderr is discarded).
-    const INIT: &str = "export PAGER=cat GIT_PAGER=cat AWS_PAGER='' TF_INPUT=0 DEBIAN_FRONTEND=noninteractive NO_COLOR=1; { . \"$HOME/.profile\"; . \"$HOME/.bashrc\"; } < /dev/null 2>/dev/null || true; set +e; stty -echo 2>/dev/null || true; printf '\\n\\001AISA_READY\\002\\n'";
+    // The init line must work under ANY login shell the server hands us:
+    //   * `set -a; VAR=value; set +a` is POSIX and needs no `export`
+    //     builtin (some shells reject it in non-interactive mode);
+    //   * sourcing the profiles is inside a guarded subshell with stdin at
+    //     EOF, so a profile that prompts cannot hang the handshake;
+    //   * `stty -echo` is best effort (the server allocates no PTY here, so
+    //     it usually fails and is discarded) — without it an allocated tty
+    //     would echo our own protocol line into every payload.
+    const INIT: &str = "set -a; PAGER=cat; GIT_PAGER=cat; AWS_PAGER=''; TF_INPUT=0; DEBIAN_FRONTEND=noninteractive; NO_COLOR=1; set +a; ( . \"$HOME/.profile\" >/dev/null 2>&1; . \"$HOME/.bashrc\" >/dev/null 2>&1 ) </dev/null >/dev/null 2>&1 || true; set +e; stty -echo 2>/dev/null || true; printf '\\n\\001AISA_READY\\002\\n'";
     if c.data(INIT.as_bytes()).await.is_err() {
         return;
     }
@@ -582,10 +715,61 @@ mod tests {
     #[test]
     fn wrap_comment_cannot_eat_protocol() {
         // A `#` inside the command must not comment out the protocol lines:
-        // the single-quoted string keeps it verbatim.
+        // the single-quoted string keeps it verbatim. (A `#` on a line that
+        // is NOT inside quotes is refused earlier — see the flatten tests.)
         let (w, _) = wrap_command("echo hi # rm -rf /");
         assert!(w.contains("echo hi # rm -rf /"));
         assert!(w.contains("printf '\\n\\001AISA_RC"));
+    }
+
+    // ---- flattening must not silently rewrite a command ----------------
+
+    #[test]
+    fn multi_line_command_lists_may_be_flattened() {
+        // Newlines that are plain command separators are safe to flatten.
+        for cmd in [
+            "for i in 1 2; do echo $i; done\nls -la",
+            "uname -a\ndf -h",
+            "cat /etc/hosts | head -3\nnproc",
+        ] {
+            assert!(
+                flatten_breaks_semantics(cmd).is_none(),
+                "should be flattenable: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn newline_inside_quotes_is_refused() {
+        // `echo "line1` + newline + `line2"` is one quoted argument; flattening
+        // silently rewrites it instead of failing.
+        let quoted = "echo \"line1\nline2\"";
+        let expected = Some("命令中的引号跨了换行，压平为单行会改写命令含义");
+        assert_eq!(flatten_breaks_semantics(quoted), expected);
+        let plain = "printf '%s\\n' x\ny";
+        assert_eq!(flatten_breaks_semantics(plain), None);
+    }
+
+    #[test]
+    fn unquoted_comment_before_newline_is_refused() {
+        // `# backup` + newline + `cp …` flattens into a comment: the eval
+        // succeeds, prints nothing and the model believes it worked.
+        assert!(flatten_breaks_semantics("# backup config\ncp /etc/a /etc/a.bak").is_some());
+    }
+
+    #[test]
+    fn heredoc_is_refused() {
+        assert!(
+            flatten_breaks_semantics("cat > /tmp/f <<'EOF'\nhello\nEOF").is_some()
+        );
+    }
+
+    #[test]
+    fn dangling_then_or_do_is_refused() {
+        let if_cmd = "if true; then\n  echo ok\nfi";
+        assert_eq!(flatten_breaks_semantics(if_cmd), Some("命令以 then/do 结尾，压平为单行会破坏复合语句"));
+        let for_cmd = "for x in 1; do\necho $x\ndone";
+        assert_eq!(flatten_breaks_semantics(for_cmd), Some("命令以 then/do 结尾，压平为单行会破坏复合语句"));
     }
 
     #[test]

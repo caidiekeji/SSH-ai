@@ -12,7 +12,7 @@
 //! requests. Every decision that can affect the remote machine is taken here.
 
 use crate::agent_plan::ExpectSpec;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Authorization scope for write operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,7 +89,41 @@ pub fn has_output_check(e: &ExpectSpec) -> bool {
 /// Done without ever checking the goal. Acceptance IDs are therefore derived
 /// only from steps carrying a positive output assertion.
 pub fn is_goal_assertive(e: Option<&ExpectSpec>) -> bool {
-    e.is_some_and(|s| is_assertive(Some(s)) && has_output_check(s))
+    e.is_some_and(|s| {
+        is_assertive(Some(s))
+            && has_output_check(s)
+            && !is_trivial_expect(s)
+    })
+}
+
+/// A template-level check against assertions that are technically checkable
+/// but prove nothing: one-character needles, or regexes that match anything.
+/// The model proposes expectations; this gate refuses the obviously lazy
+/// ones so `done` cannot be bought with `contains:["ok"]`.
+pub fn is_trivial_expect(e: &ExpectSpec) -> bool {
+    let trivial_needle = |s: &str| {
+        let t = s.trim();
+        let n = t.chars().count();
+        if n <= 3 {
+            return true;
+        }
+        // Generic success words prove nothing a no-op could not print.
+        const EMPTY_PHRASES: [&str; 12] = [
+            "ok", "okay", "done", "success", "successful", "ready", "正常", "成功", "完成", "就绪",
+            "通过", "可用",
+        ];
+        EMPTY_PHRASES.iter().any(|p| t.eq_ignore_ascii_case(p))
+    };
+    // An exit code does NOT make a weak needle strong: `grep ok` +
+    // `{"exit_code":0,"contains":["ok"]}` used to pass this gate.
+    let contains_trivial =
+        !e.contains.is_empty() && e.contains.iter().all(|s| trivial_needle(s));
+    let regex_trivial = e.regex.as_ref().is_some_and(|r| {
+        let t = r.trim();
+        t.is_empty()
+            || matches!(t, ".*" | "^" | "$" | "^.*$" | "(?i).*" | ".+" | "^.+$" | "\\w*" | "[\\s\\S]*")
+    });
+    contains_trivial || regex_trivial
 }
 
 /// May a passing verification count as goal evidence for the acceptance
@@ -170,6 +204,13 @@ pub fn resolve_acceptance_ids(steps: &[(u32, bool, bool)]) -> Vec<u32> {
     if !marked.is_empty() {
         return marked;
     }
+    // Fallback: the LAST step with a machine-checkable assertion.
+    //
+    // The caller passes `is_goal_assertive` for the third flag (positive
+    // output check + not trivial); a step that only checks an exit code — or
+    // echoes "ready" — must never become the goal's proof just because the
+    // model forgot to mark `required`. A plan with no such step therefore has
+    // NO acceptance criteria and cannot be declared Done.
     steps
         .iter()
         .rev()
@@ -180,14 +221,19 @@ pub fn resolve_acceptance_ids(steps: &[(u32, bool, bool)]) -> Vec<u32> {
 }
 
 /// The evidence the acceptance verdict is computed from.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct AcceptanceState {
-    /// Required steps whose assertions passed during Phase 1.
-    pub passed_step_ids: HashSet<u32>,
-    /// Required steps re-proved by a fresh reactive verification, KEYED BY
-    /// STEP ID. This used to be a single `reactive_verified: bool` that
-    /// short-circuited the whole gate: one re-check laundered every required
-    /// step, and it never reset after a later failure.
+    /// Acceptance step → the step_no at which its assertion LAST passed
+    /// (for reactive evidence, the step_no of the re-check).
+    ///
+    /// It used to be a plain set plus ONE global `last_pass_at`. The set made
+    /// a proof permanent, and the global timestamp made a passing step 6
+    /// "refresh" the freshness of a step 3 proof that step 5 had already
+    /// invalidated. Per-step timestamps bind freshness to the criterion.
+    pub passed_step_ids: HashMap<u32, i64>,
+    /// Deprecated alias kept for serialized checkpoints: ids re-proved by a
+    /// reactive verification (see `passed_step_ids` for the timestamps).
+    #[serde(default)]
     pub reactive_passed_ids: HashSet<u32>,
     /// step_no of the most recent PASSING goal evidence (-1 = none).
     pub last_pass_at: i64,
@@ -195,24 +241,33 @@ pub struct AcceptanceState {
     pub last_fail_at: i64,
 }
 
+impl AcceptanceState {
+    /// Record a passing proof of `id` at step `at`.
+    pub fn credit(&mut self, id: u32, at: i64) {
+        self.passed_step_ids.insert(id, at);
+        if at > self.last_pass_at {
+            self.last_pass_at = at;
+        }
+    }
+}
+
 /// Is the goal demonstrably achieved?
 ///
 /// Three conditions, all required:
 ///  1. there IS something to prove against (no assertion → no verdict);
-///  2. the evidence is FRESH — a verification that happened BEFORE the last
-///     failure proves nothing (the failed step may have undone it);
-///  3. EVERY required step has its own passing evidence — either from Phase 1
-///     or from a fresh reactive re-check of that exact step. One verification
-///     can no longer stand in for all the others.
+///  2. EVERY acceptance step has its own passing evidence that is FRESHER
+///     than the last failing step — a proof made before a later failure
+///     proves nothing, because that failure may have undone it;
+///  3. no acceptance proof is missing.
 pub fn is_acceptance_satisfied(acceptance_ids: &[u32], state: &AcceptanceState) -> bool {
     if acceptance_ids.is_empty() {
         return false;
     }
-    if state.last_fail_at >= 0 && state.last_pass_at <= state.last_fail_at {
-        return false;
-    }
     acceptance_ids.iter().all(|id| {
-        state.passed_step_ids.contains(id) || state.reactive_passed_ids.contains(id)
+        state
+            .passed_step_ids
+            .get(id)
+            .is_some_and(|at| state.last_fail_at < 0 || *at > state.last_fail_at)
     })
 }
 
@@ -392,12 +447,59 @@ pub fn trim_history<T: Clone>(list: &[T], budget: usize, cost_of: impl Fn(&T) ->
     kept
 }
 
+/// Keep a compact trace of EVERY step instead of dropping old ones entirely.
+///
+/// `trim_history` loses the first failure — the exact evidence a planner
+/// needs to avoid repeating a mistake. Claude Code's compaction keeps a
+/// hard "never compress" set; here the cheap equivalent is a one-line trace
+/// (command + pass/fail) of the steps that no longer fit in full.
+pub fn history_trace(list: &[crate::ai::AgentStepIn], kept: &[crate::ai::AgentStepIn]) -> String {
+    let kept_cmds: std::collections::HashSet<&str> =
+        kept.iter().map(|s| s.command.as_str()).collect();
+    let skipped: Vec<String> = list
+        .iter()
+        .filter(|s| !kept_cmds.contains(s.command.as_str()))
+        .map(|s| {
+            let verdict = match s.verified {
+                Some(true) => "通过",
+                Some(false) => "断言失败",
+                None => "无断言",
+            };
+            format!("{}（{verdict}）", s.command)
+        })
+        .collect();
+    if skipped.is_empty() {
+        return String::new();
+    }
+    format!("\n[已压缩的历史步骤]\n- {}\n（以上步骤的完整输出已被裁剪，仅保留结论）", skipped.join("\n- "))
+}
+
 /// Normalize a command so two spellings of the same intent compare equal.
 ///
 /// Whitespace around the command, and repeated inner spaces, carry no
 /// meaning for the shell but do defeat exact-match deduplication.
+///
+/// SECURITY: this is a DISPLAY / deduplication helper only. It must never
+/// decide whether a command is "the one the user approved": folding
+/// whitespace also folds `echo "a  b"` into `echo "a b"`, which are different
+/// commands. See [`command_identity`].
 pub fn normalize_command(cmd: &str) -> String {
     cmd.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The ONE identity used for every trust decision: what the user approved,
+/// what the plan promised, and what counts as the same command for reuse.
+///
+/// It is deliberately STRICT — surrounding whitespace is dropped, but the
+/// command body is compared byte for byte. Agreement here is the only
+/// agreement the security layer accepts.
+pub fn command_identity(cmd: &str) -> &str {
+    cmd.trim()
+}
+
+/// Same-command test for the idempotency short-circuit.
+pub fn same_command(a: &str, b: &str) -> bool {
+    command_identity(a) == command_identity(b)
 }
 
 /// Should this command be short-circuited because it already ran?
@@ -425,7 +527,7 @@ pub fn check_idempotent(
     command: &str,
     prior: &[(String, bool, String)],
 ) -> IdempotencyVerdict {
-    let norm = normalize_command(command);
+    let norm = command_identity(command);
     if norm.is_empty() {
         return IdempotencyVerdict::Proceed;
     }
@@ -434,7 +536,7 @@ pub fn check_idempotent(
     // An older verified run must NOT let us skip a newer failed one — that is
     // precisely the retry loop's job.
     if let Some((_, verified, output)) =
-        prior.iter().rev().find(|(cmd, _, _)| normalize_command(cmd) == norm)
+        prior.iter().rev().find(|(cmd, _, _)| same_command(cmd, command))
     {
         if *verified {
             return IdempotencyVerdict::Skip {
@@ -455,7 +557,7 @@ pub fn check_idempotent(
 /// the context window.
 pub fn trim_for_ai(raw: &str) -> String {
     const MAX_CHARS: usize = 6000;
-    if raw.len() <= MAX_CHARS && raw.lines().count() <= 60 {
+    if raw.chars().count() <= MAX_CHARS && raw.lines().count() <= 60 {
         return raw.to_string();
     }
     let lines: Vec<&str> = raw.split('\n').collect();
@@ -507,6 +609,9 @@ pub fn trim_for_ai(raw: &str) -> String {
     out.extend(mid);
     out.extend(tail);
     let joined = out.join("\n");
+    // ONE unit: the fast path compares BYTES for no reason other than speed,
+    // the cut below compares CHARACTERS — comparing them to the same limit
+    // let a CJK output keep three times the intended budget.
     if joined.chars().count() > MAX_CHARS + 500 {
         let cut: String = joined.chars().rev().take(MAX_CHARS + 500).collect();
         cut.chars().rev().collect()
@@ -611,23 +716,25 @@ pub const RETRYABLE_AI_ERRORS_EN: [&str; 14] = [
     "broken pipe",
     "unexpected eof",
     "temporarily unavailable",
-    "429",
-    "502",
-    "503",
+    "http 429",
+    "http 502",
+    "http 503",
 ];
 
 /// Hard failures that must NEVER be retried. Checked FIRST so a message like
 /// "API Key 无效：连接超时" is not retried three times just because it also
 /// happens to contain a transient keyword.
-pub const NON_RETRYABLE_AI_ERRORS: [&str; 12] = [
+pub const NON_RETRYABLE_AI_ERRORS: [&str; 14] = [
     "api key",
     "apikey",
     "鉴权",
     "认证失败",
     "unauthorized",
     "invalid api key",
-    "401",
-    "403",
+    "http 401",
+    "http 403",
+    "状态码 401",
+    "状态码 403",
     "余额",
     "quota exceeded",
     "insufficient",
@@ -642,15 +749,33 @@ pub const NON_RETRYABLE_AI_ERRORS: [&str; 12] = [
 /// of prose instead of JSON killed the whole task instead of being retried.
 pub fn is_retryable_ai_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
-    if NON_RETRYABLE_AI_ERRORS
-        .iter()
-        .any(|k| lower.contains(k))
-    {
+    // Bare status numbers are only meaningful next to an HTTP marker:
+    // "第 403 行解析失败" or "处理 401 条记录时超时" are NOT auth failures and
+    // must stay retryable.
+    let has_http_context = lower.contains("http")
+        || lower.contains("status")
+        || lower.contains("状态码")
+        || lower.contains("响应码");
+    let is_bare_code = |k: &str| k.chars().all(|c| c.is_ascii_digit());
+    let permanent = NON_RETRYABLE_AI_ERRORS.iter().any(|k| {
+        if is_bare_code(k) && !has_http_context {
+            false
+        } else {
+            lower.contains(k)
+        }
+    });
+    if permanent {
         return false;
     }
     msg.contains(crate::ai::AGENT_REPLY_MALFORMED)
         || RETRYABLE_AI_ERRORS.iter().any(|k| msg.contains(k))
-        || RETRYABLE_AI_ERRORS_EN.iter().any(|k| lower.contains(k))
+        || RETRYABLE_AI_ERRORS_EN.iter().any(|k| {
+            if is_bare_code(k) {
+                has_http_context && lower.contains(k)
+            } else {
+                lower.contains(k)
+            }
+        })
 }
 
 #[cfg(test)]
@@ -848,12 +973,11 @@ mod tests {
         // The reactive phase re-checked THIS required step AFTER the last
         // failure: fresh, per-step evidence.
         let mut st = AcceptanceState {
-            passed_step_ids: HashSet::new(),
             last_pass_at: 9,
             last_fail_at: 3,
             ..Default::default()
         };
-        st.reactive_passed_ids.insert(1);
+        st.credit(1, 9);
         assert!(is_acceptance_satisfied(&[1], &st));
     }
 
@@ -866,10 +990,10 @@ mod tests {
             last_fail_at: 3,
             ..Default::default()
         };
-        st.reactive_passed_ids.insert(1);
+        st.credit(1, 3);
         assert!(!is_acceptance_satisfied(&[1, 2, 3], &st));
-        st.reactive_passed_ids.insert(2);
-        st.passed_step_ids.insert(3);
+        st.credit(2, 9);
+        st.credit(3, 2);
         assert!(is_acceptance_satisfied(&[1, 2, 3], &st));
     }
 
@@ -880,8 +1004,25 @@ mod tests {
             last_fail_at: 7,
             ..Default::default()
         };
-        st.reactive_passed_ids.insert(1);
+        st.credit(1, 3);
         assert!(!is_acceptance_satisfied(&[1], &st));
+    }
+
+    #[test]
+    fn a_later_pass_on_another_step_does_not_revive_stale_evidence() {
+        // Step 1 proved at step_no 3, step 5 FAILED, step 6 re-proved step 2.
+        // The old global `last_pass_at` (6 > 5) declared step 1 fresh again.
+        let mut st = AcceptanceState {
+            last_pass_at: 6,
+            last_fail_at: 5,
+            ..Default::default()
+        };
+        st.credit(1, 3);
+        st.credit(2, 6);
+        assert!(
+            !is_acceptance_satisfied(&[1, 2], &st),
+            "step 1 evidence predates the failure"
+        );
     }
 
     #[test]
@@ -892,9 +1033,9 @@ mod tests {
             last_fail_at: -1,
             ..Default::default()
         };
-        st.passed_step_ids.insert(1);
+        st.credit(1, 5);
         assert!(!is_acceptance_satisfied(&ids, &st));
-        st.passed_step_ids.insert(2);
+        st.credit(2, 5);
         assert!(is_acceptance_satisfied(&ids, &st));
     }
 
@@ -906,8 +1047,8 @@ mod tests {
             last_fail_at: 7,
             ..Default::default()
         };
-        st.passed_step_ids.insert(1);
-        // The passing check happened BEFORE the later failure → not proof.
+        st.credit(1, 3);
+        // The passing check happened BEFORE the later failure - not proof.
         assert!(!is_acceptance_satisfied(&ids, &st));
     }
 
@@ -1225,4 +1366,81 @@ mod tests {
             IdempotencyVerdict::Proceed
         ));
     }
+    #[test]
+    fn weak_expectations_are_rejected() {
+        let weak = ExpectSpec {
+            exit_code: None,
+            contains: vec!["ok".into()],
+            not_contains: vec![],
+            regex: None,
+        };
+        assert!(is_trivial_expect(&weak));
+        assert!(!is_goal_assertive(Some(&weak)));
+
+        let strong = ExpectSpec {
+            exit_code: Some(0),
+            contains: vec!["active".into()],
+            not_contains: vec![],
+            regex: None,
+        };
+        assert!(!is_trivial_expect(&strong));
+        assert!(is_goal_assertive(Some(&strong)));
+    }
+
+    #[test]
+    fn weak_needles_are_not_made_strong_by_an_exit_code() {
+        // `grep ok` + {"exit_code":0,"contains":["ok"]} used to pass the
+        // triviality gate because the exit code exempted the needle.
+        let spec = ExpectSpec {
+            exit_code: Some(0),
+            contains: vec!["ok".into()],
+            not_contains: vec![],
+            regex: None,
+        };
+        assert!(is_trivial_expect(&spec));
+        assert!(!is_goal_assertive(Some(&spec)));
+        // A catch-all regex is equally worthless.
+        let catch_all = ExpectSpec {
+            exit_code: None,
+            contains: vec![],
+            not_contains: vec![],
+            regex: Some("(?s).*".into()),
+        };
+        // `is_trivial_expect` must treat the catch-all regex as weak too.
+
+        assert!(is_trivial_expect(&catch_all));
+    }
+
+    #[test]
+    fn acceptance_fallback_needs_a_real_output_check() {
+        // The caller passes `is_goal_assertive` for the third flag: a plan
+        // whose last step only checks an exit code has NO acceptance
+        // criterion (and can therefore never be reported Done).
+        let ids = resolve_acceptance_ids(&[(1, false, false), (2, false, false)]);
+        assert!(ids.is_empty());
+        let ids = resolve_acceptance_ids(&[(1, false, true), (2, false, false)]);
+        assert_eq!(ids, vec![1]);
+    }
+
+    #[test]
+    fn history_trace_keeps_dropped_step_conclusions() {
+        let steps: Vec<crate::ai::AgentStepIn> = (1..=5)
+            .map(|i| crate::ai::AgentStepIn {
+                command: format!("cmd{i}"),
+                output: "x".repeat(100),
+                kind: "exec".into(),
+                description: String::new(),
+                expect: String::new(),
+                verified: Some(i == 1),
+                exit_code: None,
+                failures: vec![],
+            })
+            .collect();
+        let kept = trim_history(&steps, 250, |h| h.output.len());
+        let trace = history_trace(&steps, &kept);
+        assert!(trace.contains("cmd1"));
+        assert!(trace.contains("通过"));
+        assert!(kept.len() < steps.len());
+    }
+
 }

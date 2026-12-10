@@ -6,12 +6,15 @@
 //! - HC-04: LLM traffic goes directly to the user's base_url.
 //! - HC-05: raw PTY bytes are normalized before any LLM sees them.
 
+mod agent_events;
 mod agent_plan;
 mod agent_policy;
 mod agent_runner;
+mod agent_state;
 mod agent_shell;
 mod ai;
 mod commands;
+mod key_tools;
 mod keyring_store;
 mod mcp;
 mod pipeline;
@@ -150,6 +153,8 @@ pub fn run() {
             // run, answers approvals, stops it, and reads the snapshot.
             commands::agent_run_start,
             commands::agent_approve,
+            commands::agent_approve_decision,
+            commands::agent_run_checkpoint,
             commands::agent_run_stop,
             commands::agent_run_snapshot,
             commands::agent_run_for_session,
@@ -158,6 +163,12 @@ pub fn run() {
             commands::sftp_upload_data,
             // Private key upload (file stored in app-private dir)
             commands::save_uploaded_key,
+            // Key tools: generate / inspect / convert SSH key pairs
+            // (OpenSSH <-> PEM), delegated to the system ssh-keygen.
+            commands::generate_key_pair,
+            commands::inspect_key_file,
+            commands::convert_key_format,
+            commands::public_key_of,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

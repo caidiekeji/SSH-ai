@@ -13,12 +13,15 @@ export function RiskConfirmDialogs() {
   const cancel = useStore((s) => s.cancelPrefill);
   const [checked, setChecked] = useState(false);
 
-  // Reset the red-level ack whenever a NEW pending command arrives (or the
+  // Reset the red-level ack whenever the pending command CHANGES (or the
   // dialog closes): a checkbox ticked for command A must never authorize
-  // command B after a cancel.
+  // command B. Keyed on the command text and rule, not on object identity —
+  // the store may replace `pending` with an equal object, and it may also
+  // keep the SAME object while the dialog is re-rendered.
+  const pendingKey = pending ? `${pending.assessment.rule}\u0000${pending.command}` : "";
   useEffect(() => {
     setChecked(false);
-  }, [pending]);
+  }, [pendingKey]);
 
   if (!pending || !["T3_CONFIRM_YELLOW", "T3_CONFIRM_RED"].includes(diagState)) return null;
 

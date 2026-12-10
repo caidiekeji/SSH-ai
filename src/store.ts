@@ -142,6 +142,12 @@ interface Store {
   startAgent: (goal: string) => Promise<void>;
   stopAgent: () => Promise<void>;
   resolveAgent: (ok: boolean) => Promise<void>;
+  resolveAgentDecision: (
+    decision: "approve" | { edit: string } | "rejectStep" | "rejectRun",
+    runId?: number,
+  ) => Promise<void>;
+  /** Point the agent card at a run (used by the edit dialog). */
+  setAgentRunId: (runId: number) => void;
 
   // ---- server dashboard ----
   serverInfo: ServerInfo | null;
@@ -177,6 +183,10 @@ let diagRunning = false;
  */
 const applyAgentSnapshot = (snap: AgentRunSnapshot) => {
   const view = toView(snap);
+  // A cancelled run keeps publishing while it winds down: its late events
+  // must not scroll the card back to the previous task's steps/status.
+  const current = useStore.getState().agentRunId;
+  if (view.runId !== current && view.runId < current) return;
   useStore.setState({
     agentStatus: view.status,
     agentGoal: view.goal,
@@ -203,6 +213,9 @@ const reattachAgent = async () => {
   if (sid === null) return;
   try {
     const snap = await ipc.agentRunForSession(sid);
+    // The user may have switched tabs while this call was in flight: the
+    // answer belongs to `sid`, not to whatever session is current now.
+    if (useStore.getState().sessionId !== sid) return;
     if (snap) {
       applyAgentSnapshot(snap);
     } else {
@@ -228,6 +241,12 @@ const reattachAgent = async () => {
 
 // Previous raw byte/sector counters (for computing per-second rates).
 let lastIoRaw: { sessionId: number; rx: number; tx: number; dr: number; dw: number; t: number } | null = null;
+
+// Start/stop handshake: `startAgent` is async, so remember a stop pressed
+// before the backend returned the run id, and a sequence number that lets
+// a superseded start detect its staleness.
+let startToken = 0;
+let stopRequested = false;
 
 export const useStore = create<Store>((set, get) => ({
   sessionId: null,
@@ -333,7 +352,13 @@ export const useStore = create<Store>((set, get) => ({
   },
   closeTab: async (sessionId) => {
     const { tabs, activeTabId } = get();
-    await ipc.sshDisconnect(sessionId).catch(() => {});
+    try {
+      await ipc.sshDisconnect(sessionId);
+    } catch (e) {
+      // The tab is removed anyway (the user asked for it), but a session
+      // that is still OPEN on the server must not look cleanly closed.
+      set({ connError: `断开连接失败（会话可能仍在远端保持）：${String(e)}` });
+    }
     const rest = tabs.filter((t) => t.sessionId !== sessionId);
     if (rest.length === 0) {
       set({
@@ -435,7 +460,10 @@ export const useStore = create<Store>((set, get) => ({
     if (!sessionId) return set({ diagError: "请先连接主机" });
     if (diagRunning) return set({ diagError: "已有诊断正在进行" });
     diagRunning = true;
-    lastQuestion = question;
+    // Keep the last NON-EMPTY question: card buttons start a context-only
+    // diagnosis with "", and overwriting the stored question with it made
+    // the retry button replay nothing.
+    if (question.trim()) lastQuestion = question;
     const card: DiagnosisCard = {
       id: nextCardId(),
       createdAt: Date.now(),
@@ -498,6 +526,12 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   retryDiagnosis: async () => {
+    // "重试" after a context-driven diagnosis (the question was empty) has
+    // nothing to replay: repeat the same request instead of sending "".
+    if (!lastQuestion.trim()) {
+      set({ diagError: "本次诊断没有可重放的提问，请重新发起" });
+      return;
+    }
     await get().startDiagnosis(lastQuestion);
   },
 
@@ -512,6 +546,9 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   requestInsert: async (_cardId, command, hint) => {
+    // A confirmation already on screen must not be silently replaced: its
+    // red-level checkbox would then authorise a DIFFERENT command.
+    if (get().pendingPrefill) return;
     // T2 → T3: local risk grading happens synchronously on the Rust side;
     // the AI hint is NOT trusted (PRD §5.5).
     const assessment = await ipc.assessRisk(command, hint);
@@ -660,7 +697,13 @@ export const useStore = create<Store>((set, get) => ({
     }
     if (st.agentStatus === "running" || st.agentStatus === "waiting") return;
     if (!goal.trim()) return;
+    // Remember a stop request made BEFORE the backend returned the id:
+    // the start call is async, and a click in that window used to find
+    // `agentRunId` 0 and silently do nothing.
+    const token = ++startToken;
+    stopRequested = false;
     set({
+      agentRunId: 0,
       agentStatus: "running",
       agentGoal: goal,
       agentSteps: [],
@@ -675,7 +718,15 @@ export const useStore = create<Store>((set, get) => ({
     });
     try {
       const runId = await ipc.agentRunStart(st.sessionId, goal, st.activeProfileId);
+      if (token !== startToken) {
+        // A newer start superseded this one while it was in flight.
+        return;
+      }
       set({ agentRunId: runId });
+      if (stopRequested) {
+        stopRequested = false;
+        await get().stopAgent();
+      }
     } catch (e) {
       set({ agentStatus: "failed", agentError: String(e) });
     }
@@ -683,7 +734,11 @@ export const useStore = create<Store>((set, get) => ({
 
   stopAgent: async () => {
     const runId = get().agentRunId;
-    if (!runId) return;
+    if (!runId) {
+      // The start call has not returned yet: remember the request.
+      stopRequested = true;
+      return;
+    }
     try {
       await ipc.agentRunStop(runId);
     } catch {
@@ -701,6 +756,16 @@ export const useStore = create<Store>((set, get) => ({
       set({ agentError: String(e) });
     }
   },
+  resolveAgentDecision: async (decision, runIdArg) => {
+    const runId = runIdArg ?? get().agentRunId;
+    if (!runId) return;
+    try {
+      await ipc.agentApproveDecision(runId, decision);
+    } catch (e) {
+      set({ agentError: String(e) });
+    }
+  },
+  setAgentRunId: (runId) => set({ agentRunId: runId }),
   // ---- server dashboard ----
   serverInfo: null,
   serverError: "",

@@ -19,8 +19,12 @@ pub struct ConnectionConfig {
     pub host: String,
     pub port: u16,
     pub username: String,
-    /// "password" | "publickey"
+    /// "password" | "publickey" (SSH only)
     pub auth_method: String,
+    /// `"ssh"` | `"telnet"` | `"raw"`. Older config files have no field and
+    /// load as SSH, which is what they were.
+    #[serde(default = "default_transport")]
+    pub transport: String,
     #[serde(default)]
     pub key_path: Option<String>,
     /// Optional group label for the session list (e.g. "生产环境").
@@ -62,7 +66,12 @@ pub struct AppSettings {
     #[serde(default)]
     pub prompts: Vec<PromptEntry>,
     /// Agent mode: auto-execute green (low-risk) commands without approval.
-    #[serde(default = "default_true")]
+    ///
+    /// DEFAULT OFF. A green classification only means "the local rules read
+    /// it as read-only" — it is NOT the user's authorization. On by default,
+    /// a prompt-injected or mistaken read command ran on the server with
+    /// nobody in the loop; the user now has to enable it deliberately.
+    #[serde(default)]
     pub agent_auto_green: bool,
     /// Agent mode: per-command exec timeout in seconds (5..=300).
     #[serde(default = "default_agent_exec_timeout")]
@@ -82,6 +91,11 @@ pub struct AppSettings {
     pub mcp_port: u16,
     #[serde(default)]
     pub mcp_token: String,
+    /// Allow the MCP `upload_file` tool (writes remote files). Off by
+    /// default: `exec_command` is read-only, and an unguarded upload would
+    /// make that promise meaningless.
+    #[serde(default)]
+    pub mcp_allow_file_write: bool,
 }
 
 fn default_diagnosis_depth() -> u32 {
@@ -94,6 +108,10 @@ fn default_true() -> bool {
 
 fn default_agent_exec_timeout() -> u64 {
     60
+}
+
+fn default_transport() -> String {
+    "ssh".into()
 }
 
 fn default_agent_policy() -> String {

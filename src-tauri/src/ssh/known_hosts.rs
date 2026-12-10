@@ -122,14 +122,21 @@ impl KnownHosts {
 }
 
 /// Compute an OpenSSH-style SHA256 fingerprint from a public key blob.
-pub fn fingerprint_from_key_blob(algo: &str, b64_body: &str) -> Result<String, String> {
+///
+/// The return value is EXACTLY what `ssh-keygen -l` / OpenSSH prints —
+/// `SHA256:<base64-no-pad>` — so a user can compare it character by character
+/// with the string the server operator sends them. The previous form
+/// (`SHA256:<algo>:<b64>`) never matched anything OpenSSH shows, which turned
+/// the first-connection check into a formality users click through blindly.
+/// Callers that want to show the algorithm render `algo` separately.
+pub fn fingerprint_from_key_blob(_algo: &str, b64_body: &str) -> Result<String, String> {
     use base64::Engine;
     let blob = base64::engine::general_purpose::STANDARD
         .decode(b64_body.trim())
         .map_err(|e| format!("bad key blob: {e}"))?;
     let digest = Sha256::digest(&blob);
     let fp = base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest);
-    Ok(format!("SHA256:{algo}:{fp}"))
+    Ok(format!("SHA256:{fp}"))
 }
 
 fn iso_now() -> String {
@@ -179,7 +186,10 @@ mod tests {
         // OpenSSH ed25519 example blob.
         let b64 = "AAAAC3NzaC1lZDI1NTE5AAAAIB4/1N5vFm6UJyNMYGcxNQ3gRqXSNiM7XvqZLGK5Tm8H";
         let fp = fingerprint_from_key_blob("ssh-ed25519", b64).unwrap();
-        assert!(fp.starts_with("SHA256:ssh-ed25519:"));
+        // EXACTLY the OpenSSH form (`ssh-keygen -l`), so a user can compare
+        // it with what the server operator reports: no algorithm prefix.
+        assert!(fp.starts_with("SHA256:"));
+        assert!(!fp.contains("ssh-ed25519"));
         assert!(!fp.contains('='));
         assert!(fingerprint_from_key_blob("ssh-ed25519", "not-base64!!!").is_err());
     }

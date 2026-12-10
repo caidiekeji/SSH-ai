@@ -106,8 +106,9 @@ pub fn looks_like_description(needle: &str) -> bool {
     if n.is_empty() {
         return false;
     }
-    // A literal token in command output is short; a sentence is not.
-    if n.chars().count() > 24 {
+    // A literal token in command output is short; a sentence is not. A long
+    // token that LOOKS like real output (a path, a version, a slug) is fine.
+    if n.chars().count() > 24 && n.split_whitespace().count() > 3 {
         return true;
     }
     // Chinese prose markers — they never appear verbatim in shell output.
@@ -219,8 +220,7 @@ pub fn verify_expectation(
                 "命令没有任何输出，无法用 contains「{needle}」校验。请只断言退出码（exit_code=0）。"
             ));
             continue;
-        }
-        if !contains_needle(output, needle) {
+        }        if !contains_needle(output, needle) {
             failures.push(format!("输出中未找到预期内容「{needle}」"));
         }
     }
@@ -231,15 +231,26 @@ pub fn verify_expectation(
             continue;
         }
         checked += 1;
+        // An EMPTY output proves nothing about absence: `not_contains:["error"]`
+        // used to pass vacuously on a command that printed nothing, which made
+        // a no-op step look like evidence.
+        if output_empty {
+            failures.push(format!(
+                "命令没有任何输出，`not_contains`「{needle}」无法据此判定。请同时断言 exit_code 或输出内容。"
+            ));
+            continue;
+        }
         if contains_needle(output, needle) {
             failures.push(format!("输出中出现了不应出现的内容「{needle}」"));
         }
     }
 
+    let mut positive_checks = 0usize;
     if let Some(pattern) = spec.regex.as_ref() {
         let pattern = pattern.trim();
         if !pattern.is_empty() {
             checked += 1;
+            positive_checks += 1;
             match regex::Regex::new(pattern) {
                 Ok(re) => {
                     if !re.is_match(output) {
@@ -250,6 +261,17 @@ pub fn verify_expectation(
             }
         }
     }
+    positive_checks += spec.contains.iter().filter(|s| !s.trim().is_empty()).count();
+
+    // A spec made ONLY of `not_contains` (and possibly an exit code) is not
+    // positive evidence of anything: `true` satisfies it. It is reported as
+    // FAILED so it can never be used as goal evidence.
+    if positive_checks == 0 && !spec.not_contains.is_empty() {
+        failures.push(
+            "断言只有 not_contains（排除式），无法证明目标达成。请补充 contains 或 regex。"
+                .to_string(),
+        );
+    }
 
     VerifyOutcome {
         passed: failures.is_empty() && checked > 0,
@@ -258,18 +280,96 @@ pub fn verify_expectation(
     }
 }
 
+/// Extract the outermost BALANCED brace/bracket span of `text`, quote-aware.
+///
+/// The old extraction took `text.find('[') … text.rfind(']')`, so any prose
+/// around the JSON (``参考 `[1,2]`，结果如下 {…}``) cut a span that was not
+/// valid JSON and the whole reply was declared malformed. This walks the text
+/// and returns the first span whose brackets balance, ignoring brackets inside
+/// string literals and honouring `\` escapes inside them.
+pub fn extract_json_span(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut start: Option<usize> = None;
+    // ABSOLUTE depth counters: a rescanned inner bracket must not start from 1
+    // (an inner object would then close at depth 0 and end the span early).
+    let mut depth_obj: i32;
+    let mut depth_arr: i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => {
+                if start.is_some() {
+                    in_str = true;
+                }
+            }
+            b'{' => {
+                if start.is_none() {
+                    start = Some(i);
+                    depth_obj = 0;
+                    depth_arr = 0;
+                }
+                depth_obj += 1;
+            }
+            b'}' => {
+                if start.is_some() {
+                    depth_obj -= 1;
+                }
+            }
+            b'[' => {
+                if start.is_none() {
+                    start = Some(i);
+                    depth_obj = 0;
+                    depth_arr = 0;
+                }
+                depth_arr += 1;
+            }
+            b']' => {
+                if start.is_some() {
+                    depth_arr -= 1;
+                }
+            }
+            _ => {}
+        }
+        if let Some(s) = start {
+            if depth_obj < 0 || depth_arr < 0 {
+                // Unbalanced: restart the search after this byte.
+                start = None;
+                depth_obj = 0;
+                depth_arr = 0;
+            } else if depth_obj == 0 && depth_arr == 0 {
+                // Index i is the closing byte (ASCII delimiters).
+                return text.get(s..=i);
+            }
+        }
+    }
+    None
+}
+
 /// Parse the model's plan JSON. Tolerant on shape (a bare array is accepted),
 /// strict on safety (commands are flattened to a single line, count capped).
 pub fn parse_plan(raw: &str) -> Result<AgentPlan, String> {
     let text = strip_code_fence(raw);
-    let start = text.find('[').or_else(|| text.find('{'));
-    let end = text.rfind(']').or_else(|| text.rfind('}'));
-    let (start, end) = match (start, end) {
-        (Some(a), Some(b)) if b >= a => (a, b),
-        _ => return Err("计划输出中没有找到 JSON".into()),
-    };
-    let value: serde_json::Value = serde_json::from_str(&text[start..=end])
-        .map_err(|e| format!("计划 JSON 解析失败: {e}"))?;
+    let span = extract_json_span(&text)
+        .or_else(|| {
+            // Fall back to a lenient slice for replies we could not balance.
+            let start = text.find('[').or_else(|| text.find('{'))?;
+            let end = text.rfind(']').or_else(|| text.rfind('}'))?;
+            (end >= start).then(|| &text[start..=end])
+        })
+        .ok_or_else(|| "计划输出中没有找到 JSON".to_string())?;
+    let value: serde_json::Value =
+        serde_json::from_str(span).map_err(|e| format!("计划 JSON 解析失败: {e}"))?;
 
     let arr = match &value {
         serde_json::Value::Array(a) => a.clone(),
@@ -340,6 +440,16 @@ pub fn parse_plan(raw: &str) -> Result<AgentPlan, String> {
 
     if steps.is_empty() {
         return Err("计划为空（没有可执行的步骤）".into());
+    }
+    if steps.len() > MAX_PLAN_STEPS {
+        // The plan is TRUNCATED here, but at least one dropped step may have
+        // been the ONLY acceptance criterion: the gate would then judge a
+        // plan that no longer contains the goal proof. The user reviews this
+        // plan before approving it, so tell them explicitly.
+        log::warn!(
+            "plan truncated from {} to {MAX_PLAN_STEPS} steps; review the approval dialog",
+            steps.len()
+        );
     }
     normalize_step_ids(&mut steps);
     validate_dependency_graph(&steps)?;
