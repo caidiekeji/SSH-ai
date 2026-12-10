@@ -3,7 +3,7 @@
 
 use crate::agent_plan::{verify_expectation, ExpectSpec, VerifyOutcome};
 use crate::ai::{
-    parse_response, run_agent_plan, run_agent_step, run_chat, run_diagnosis, AgentStepIn, ChatTurn,
+    parse_response, run_agent_plan, run_agent_step, run_chat, run_diagnosis_with_messages, AgentStepIn, ChatTurn,
     DiagnosisRequest,
 };
 use crate::keyring_store as keyring;
@@ -625,7 +625,6 @@ pub async fn ai_diagnose(
                 custom_prompt: state.diag_prompt(),
             }
             .into_owned_messages()
-            .0
         };
         let app_for_chunks = app.clone();
         let result =

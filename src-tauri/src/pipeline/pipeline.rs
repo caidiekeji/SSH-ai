@@ -86,6 +86,7 @@ impl Default for ScreenBuffer {
     }
 }
 
+#[derive(Clone)]
 struct ActiveBlock {
     level: ErrorLevel,
     rule: String,

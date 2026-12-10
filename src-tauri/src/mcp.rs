@@ -421,7 +421,7 @@ async fn run_tool(app: &tauri::AppHandle, name: &str, args: &Value) -> Result<St
                     "已拒绝：MCP 仅允许写入 /tmp 下的路径（收到 {remote_path}）"
                 ));
             }
-            crate::commands::sftp_upload_data(st, session_id, remote_path, data_b64, Some("approved")).await
+            crate::commands::sftp_upload_data(st, session_id, remote_path, data_b64, Some("approved".to_string())).await
         }
         "download_file" => {
             use base64::Engine;

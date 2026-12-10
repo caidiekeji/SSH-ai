@@ -2,7 +2,7 @@
 //! Strips CSI/OSC/APC sequences, handles \r overwrite and backspace.
 //! Unknown sequences are skipped and counted — never block rendering.
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct AnsiStats {
     pub csi_skipped: u64,
     pub osc_skipped: u64,

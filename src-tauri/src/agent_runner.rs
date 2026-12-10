@@ -621,7 +621,7 @@ pub async fn run_agent_task(
             &ctx,
             &mut plan_approved,
             &approved_commands,
-            &approved_red,
+            &mut approved_red,
             &acceptance_pairs,
             Action {
                 command: plan_step.command.clone(),
@@ -684,7 +684,7 @@ pub async fn run_agent_task(
                     {
                         // credit() records WHEN the proof happened: freshness is per step,
                         // so a later pass on another step cannot revive it.
-                        acceptance_state.credit(plan_step.id, this_step as i64);
+                        acceptance_state.credit(plan_step.id, run_state.step_no as i64);
                     }
                 } else {
                     failed_ids.insert(plan_step.id);
@@ -886,6 +886,7 @@ pub async fn run_agent_task(
                 &ctx,
                 &mut plan_approved,
                 &approved_commands,
+                &mut approved_red,
                 &acceptance_pairs,
                 Action {
                     command: out.keys.clone().unwrap_or_default(),
@@ -965,7 +966,7 @@ pub async fn run_agent_task(
             &ctx,
             &mut plan_approved,
             &approved_commands,
-            &approved_red,
+            &mut approved_red,
             &acceptance_pairs,
             Action {
                 command: out.command.clone().unwrap_or_default(),
@@ -1134,7 +1135,7 @@ async fn run_action(
     ctx: &RunContext,
     plan_approved: &mut bool,
     approved_commands: &HashSet<String>,
-    approved_red: &HashSet<String>,
+    approved_red: &mut HashSet<String>,
     acceptance_pairs: &[(u32, String)],
     action: Action,
 ) -> ActionOutcome {

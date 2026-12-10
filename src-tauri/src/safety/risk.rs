@@ -454,8 +454,11 @@ fn unwrap_payloads(cmd: &str) -> Vec<String> {
                 buf.clear();
             }
             c if Some(c) == quote => {
-                let text = buf.clone();
-                if !text.trim().is_empty() {
+                // What the shell delivers is the payload AFTER quote and
+                // backslash removal (`r''m` -> `rm`), so normalise before
+                // handing it to the blacklist.
+                let text = normalize_transformed(&buf);
+                if !text.is_empty() {
                     out.push(text);
                 }
                 quote = None;
@@ -645,12 +648,12 @@ impl RiskEngine {
         if let Some(a) = scan_rules(cmd, unlock) {
             return a;
         }
-        self.assess_base(cmd)
+        self.assess_base(cmd, unlock)
     }
 
     /// The layered grading WITHOUT any blacklist pass: segments, write rules,
     /// structural veto, read whitelist, default. Shared by `assess_with`.
-    fn assess_base(&self, cmd: &str) -> RiskAssessment {
+    fn assess_base(&self, cmd: &str, unlock: Unlock) -> RiskAssessment {
         let substitution = cmd.contains("$(") || cmd.contains('`');
         let segments = match split_segments(cmd) {
             Some(s) => s,
@@ -668,7 +671,7 @@ impl RiskEngine {
         let mut worst_rule = "read-only".to_string();
         let mut worst_reason = "只读命令".to_string();
         for seg in &segments {
-            let a = self.assess_single(seg);
+            let a = self.assess_single(seg, unlock);
             if a.level > worst {
                 worst = a.level;
                 worst_rule = a.rule;
@@ -704,7 +707,7 @@ impl RiskEngine {
     }
 
     /// Grade ONE segment (already free of `;` `|` `&` and newlines).
-    fn assess_single(&self, seg: &str) -> RiskAssessment {
+    fn assess_single(&self, seg: &str, unlock: Unlock) -> RiskAssessment {
         let cmd = seg.trim();
         if cmd.is_empty() {
             return RiskAssessment {
@@ -716,7 +719,11 @@ impl RiskEngine {
 
         // Per-segment blacklist pass (cheap; the whole-command pass already
         // ran, but a segment can match a pattern the full string check missed).
-        if let Some(a) = scan_rules(cmd, Unlock::None) {
+        // The caller's unlock covers THE WHOLE command text it approved,
+        // so it also applies to each segment of that text. It never covers a
+        // payload: `scan_transformed` re-scans those with the wrapper rule
+        // always on (`direct_rules(_, false)`).
+        if let Some(a) = scan_rules(cmd, unlock) {
             return a;
         }
 

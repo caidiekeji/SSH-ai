@@ -292,8 +292,8 @@ pub fn extract_json_span(text: &str) -> Option<&str> {
     let mut start: Option<usize> = None;
     // ABSOLUTE depth counters: a rescanned inner bracket must not start from 1
     // (an inner object would then close at depth 0 and end the span early).
-    let mut depth_obj: i32;
-    let mut depth_arr: i32;
+    let mut depth_obj: i32 = 0;
+    let mut depth_arr: i32 = 0;
     let mut in_str = false;
     let mut escaped = false;
     for (i, &b) in bytes.iter().enumerate() {

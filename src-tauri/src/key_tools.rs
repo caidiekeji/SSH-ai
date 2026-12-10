@@ -558,7 +558,7 @@ pub async fn convert(
     if private_path.exists() {
         return Err(format!("同名密钥已存在：{}", private_path.display()));
     }
-    std::fs::copy(&info.path, &private_path).map_err(|e| format!("复制私钥失败: {e}"))?
+    std::fs::copy(&info.path, &private_path).map_err(|e| format!("复制私钥失败: {e}"))?;
     // Start the copy from a clean slate: a stale .pub would be rewritten too.
     let public_path = dir.join(format!("{stem}.{tag}.pub"));
     let _ = std::fs::remove_file(&public_path);
@@ -609,7 +609,7 @@ pub async fn convert(
         _ => String::new(),
     };
     if !public_line.is_empty() {
-        std::fs::write(&public_path, format!("{public_line}{NL}"))
+        std::fs::write(&public_path, format!("{public_line}\n"))
             .map_err(|e| format!("写入公钥失败: {e}"))?;
     }
     let fingerprint = if public_line.is_empty() {

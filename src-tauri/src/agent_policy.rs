@@ -96,6 +96,31 @@ pub fn is_goal_assertive(e: Option<&ExpectSpec>) -> bool {
     })
 }
 
+/// Is this regex a pattern that matches everything? The model reaches for
+/// `.*`, `(?s).*`, `^.*$` … whenever it wants a "pass" without naming what it
+/// expects, so those count as no assertion at all.
+fn is_catch_all_regex(r: &str) -> bool {
+    let t = r.trim();
+    if t.is_empty() {
+        return true;
+    }
+    // Strip leading inline flags (`(?s)`, `(?i)`, `(?is)` …): they change how
+    // `.` behaves, never what the pattern requires.
+    let body = match t.strip_prefix("(?") {
+        Some(rest) => match rest.find(')') {
+            Some(i) if !rest[..i].is_empty() && rest[..i].chars().all(|c| "imsxUu".contains(c)) => {
+                &rest[i + 1..]
+            }
+            _ => t,
+        },
+        None => t,
+    };
+    matches!(
+        body,
+        ".*" | "^" | "$" | "^$" | "^.*$" | ".+" | "^.+$" | "\\w*" | "\\s*" | "[\\s\\S]*" | "(?s:.*)"
+    )
+}
+
 /// A template-level check against assertions that are technically checkable
 /// but prove nothing: one-character needles, or regexes that match anything.
 /// The model proposes expectations; this gate refuses the obviously lazy
@@ -118,11 +143,7 @@ pub fn is_trivial_expect(e: &ExpectSpec) -> bool {
     // `{"exit_code":0,"contains":["ok"]}` used to pass this gate.
     let contains_trivial =
         !e.contains.is_empty() && e.contains.iter().all(|s| trivial_needle(s));
-    let regex_trivial = e.regex.as_ref().is_some_and(|r| {
-        let t = r.trim();
-        t.is_empty()
-            || matches!(t, ".*" | "^" | "$" | "^.*$" | "(?i).*" | ".+" | "^.+$" | "\\w*" | "[\\s\\S]*")
-    });
+    let regex_trivial = e.regex.as_ref().is_some_and(|r| is_catch_all_regex(r));
     contains_trivial || regex_trivial
 }
 
@@ -527,7 +548,10 @@ pub fn check_idempotent(
     command: &str,
     prior: &[(String, bool, String)],
 ) -> IdempotencyVerdict {
-    let norm = command_identity(command);
+    // Dedup only: fold whitespace so `systemctl   status  nginx` and
+    // `systemctl status nginx` compare equal. Trust decisions keep using the
+    // strict `command_identity` (see its SECURITY note).
+    let norm = normalize_command(command);
     if norm.is_empty() {
         return IdempotencyVerdict::Proceed;
     }
@@ -536,7 +560,10 @@ pub fn check_idempotent(
     // An older verified run must NOT let us skip a newer failed one — that is
     // precisely the retry loop's job.
     if let Some((_, verified, output)) =
-        prior.iter().rev().find(|(cmd, _, _)| same_command(cmd, command))
+        prior
+            .iter()
+            .rev()
+            .find(|(cmd, _, _)| normalize_command(cmd) == norm)
     {
         if *verified {
             return IdempotencyVerdict::Skip {
@@ -985,15 +1012,17 @@ mod tests {
     fn one_reactive_recheck_cannot_launder_all_required_steps() {
         // Regression: the old single `reactive_verified` bool short-circuited
         // the gate, so re-proving step 1 marked steps 2 and 3 as done too.
+        // Every required step needs its OWN proof, made after the last
+        // failure (per-step freshness — see `is_acceptance_satisfied`).
         let mut st = AcceptanceState {
             last_pass_at: 9,
             last_fail_at: 3,
             ..Default::default()
         };
-        st.credit(1, 3);
+        st.credit(1, 9);
         assert!(!is_acceptance_satisfied(&[1, 2, 3], &st));
         st.credit(2, 9);
-        st.credit(3, 2);
+        st.credit(3, 9);
         assert!(is_acceptance_satisfied(&[1, 2, 3], &st));
     }
 

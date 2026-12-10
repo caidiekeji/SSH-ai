@@ -142,6 +142,14 @@ pub fn flatten_breaks_semantics(command: &str) -> Option<&'static str> {
         if quote.is_some() {
             return Some("命令中的引号跨了换行，压平为单行会改写命令含义");
         }
+        // A line that ends in `then` / `do` is waiting for the NEXT line
+        // (`if true; then` / `for x in 1; do`). Flattening the newline away
+        // turns `if true; then\n echo ok\nfi` into `if true; then echo ok fi`,
+        // which the shell parses differently — refuse instead.
+        let line_trimmed = line.trim_end();
+        if line_trimmed.ends_with("then") || line_trimmed.ends_with("do") {
+            return Some("命令以 then/do 结尾，压平为单行会破坏复合语句");
+        }
     }
     if command.contains("<<") || command.contains("<<-") {
         return Some("命令使用了 heredoc（<< EOF），压平为单行会破坏内容");
